@@ -1,0 +1,64 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "patchproof"
+version = "0.1.0"
+description = "Agent-agnostic verification and evaluation for coding-agent patches"
+readme = "README.md"
+requires-python = ">=3.12"
+authors = [{ name = "PatchProof contributors" }]
+classifiers = [
+  "Development Status :: 2 - Pre-Alpha",
+  "Environment :: Console",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Typing :: Typed",
+]
+dependencies = [
+  "pydantic>=2.7,<3",
+  "pydantic-settings>=2.3,<3",
+  "typer>=0.12,<1",
+]
+
+[project.optional-dependencies]
+dev = [
+  "mypy>=1.10,<2",
+  "pytest>=8.2,<9",
+  "pytest-cov>=5,<7",
+  "ruff>=0.5,<1",
+]
+
+[project.scripts]
+patchproof = "patchproof.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/patchproof"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+extend-exclude = [".patchproof", "artifacts", "experiments/results"]
+
+[tool.ruff.lint]
+select = ["B", "E", "F", "I", "RUF", "SIM", "UP"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_configs = true
+files = ["src", "tests"]
+
+[tool.pytest.ini_options]
+addopts = "-ra --strict-config --strict-markers"
+testpaths = ["tests"]
+markers = ["integration: tests that cross a process, Git, Docker, or persistence boundary"]
+
+[tool.coverage.run]
+branch = true
+source = ["patchproof"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
