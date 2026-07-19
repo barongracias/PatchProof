@@ -1,0 +1,209 @@
+"""Tests for local content-addressed artefact persistence."""
+
+import hashlib
+import os
+import stat
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from patchproof.artifacts.models import ArtifactReference
+from patchproof.artifacts.store import ArtefactStoreError, LocalArtifactStore
+
+
+def _put(store: LocalArtifactStore, data: bytes = b"evidence\n") -> ArtifactReference:
+    return store.put(
+        data,
+        media_type="text/plain",
+        producer="unit-test/v1",
+        logical_name="runs/run-1/evidence.log",
+    )
+
+
+def _blob_path(store: LocalArtifactStore, data: bytes) -> Path:
+    return store.root / "blobs" / hashlib.sha256(data).hexdigest()
+
+
+def test_store_creates_private_directories_and_blob(tmp_path: Path) -> None:
+    data = b"verified evidence\n"
+    store = LocalArtifactStore(tmp_path / "nested" / "artefacts")
+
+    reference = _put(store, data)
+
+    assert reference.digest == f"sha256:{hashlib.sha256(data).hexdigest()}"
+    assert reference.byte_count == len(data)
+    assert store.read(reference, max_bytes=len(data)) == data
+    assert not list((store.root / "blobs").glob(".pending-*"))
+    if os.name == "posix":
+        assert stat.S_IMODE(store.root.stat().st_mode) == 0o700
+        assert stat.S_IMODE((store.root / "blobs").stat().st_mode) == 0o700
+        assert stat.S_IMODE(_blob_path(store, data).stat().st_mode) == 0o600
+
+
+def test_store_deduplicates_identical_bytes(tmp_path: Path) -> None:
+    data = b"same bytes"
+    store = LocalArtifactStore(tmp_path / "artefacts")
+
+    first = _put(store, data)
+    second = store.put(
+        data,
+        media_type="application/octet-stream",
+        producer="another-producer/v2",
+        logical_name="different/name.bin",
+    )
+
+    assert second.digest == first.digest
+    assert second.logical_name != first.logical_name
+    assert [path.name for path in (store.root / "blobs").iterdir()] == [
+        hashlib.sha256(data).hexdigest()
+    ]
+
+
+def test_put_validates_metadata_before_writing(tmp_path: Path) -> None:
+    store = LocalArtifactStore(tmp_path / "artefacts")
+
+    with pytest.raises(ValidationError, match="logical name"):
+        store.put(
+            b"must not be stored",
+            media_type="text/plain",
+            producer="unit-test/v1",
+            logical_name="../escaped.log",
+        )
+
+    assert not list((store.root / "blobs").iterdir())
+
+
+def test_read_enforces_explicit_size_limit(tmp_path: Path) -> None:
+    store = LocalArtifactStore(tmp_path / "artefacts")
+    reference = _put(store, b"12345")
+
+    with pytest.raises(ArtefactStoreError, match="exceeding limit 4"):
+        store.read(reference, max_bytes=4)
+    with pytest.raises(ValueError, match="non-negative integer"):
+        store.read(reference, max_bytes=-1)
+
+
+def test_empty_blob_can_be_read_with_zero_limit(tmp_path: Path) -> None:
+    store = LocalArtifactStore(tmp_path / "artefacts")
+    reference = _put(store, b"")
+
+    assert store.read(reference, max_bytes=0) == b""
+
+
+def test_store_rejects_tampered_blob(tmp_path: Path) -> None:
+    data = b"original"
+    store = LocalArtifactStore(tmp_path / "artefacts")
+    reference = _put(store, data)
+    _blob_path(store, data).write_bytes(b"modified")
+
+    with pytest.raises(ArtefactStoreError, match="digest verification"):
+        store.read(reference, max_bytes=len(data))
+    with pytest.raises(ArtefactStoreError, match="digest verification"):
+        _put(store, data)
+
+
+def test_read_rejects_reference_with_wrong_byte_count(tmp_path: Path) -> None:
+    data = b"evidence"
+    store = LocalArtifactStore(tmp_path / "artefacts")
+    reference = _put(store, data)
+    wrong_reference = ArtifactReference(
+        digest=reference.digest,
+        byte_count=len(data) - 1,
+        media_type=reference.media_type,
+        producer=reference.producer,
+        logical_name=reference.logical_name,
+    )
+
+    with pytest.raises(ArtefactStoreError, match="bytes; expected"):
+        store.read(wrong_reference, max_bytes=len(data))
+
+
+def test_read_revalidates_constructed_reference_before_using_digest_path(tmp_path: Path) -> None:
+    store = LocalArtifactStore(tmp_path / "artefacts")
+    invalid_reference = ArtifactReference.model_construct(
+        digest="sha256:../outside",
+        byte_count=0,
+        media_type="text/plain",
+        producer="unit-test/v1",
+        logical_name="safe/name.txt",
+    )
+
+    with pytest.raises(ArtefactStoreError, match="invalid artifact reference"):
+        store.read(invalid_reference, max_bytes=0)
+
+
+def test_store_rejects_non_regular_blob_path(tmp_path: Path) -> None:
+    data = b"blocked"
+    store = LocalArtifactStore(tmp_path / "artefacts")
+    _blob_path(store, data).mkdir(mode=0o700)
+
+    with pytest.raises(ArtefactStoreError, match="regular file"):
+        _put(store, data)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink semantics required")
+def test_store_rejects_symlink_blob_path(tmp_path: Path) -> None:
+    data = b"blocked"
+    store = LocalArtifactStore(tmp_path / "artefacts")
+    target = tmp_path / "target"
+    target.write_bytes(data)
+    target.chmod(0o600)
+    _blob_path(store, data).symlink_to(target)
+
+    with pytest.raises(ArtefactStoreError, match=r"safe readable file|symlink"):
+        _put(store, data)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission semantics required")
+def test_store_rejects_permissive_existing_root(tmp_path: Path) -> None:
+    root = tmp_path / "artefacts"
+    root.mkdir(mode=0o700)
+    root.chmod(0o755)
+
+    with pytest.raises(ArtefactStoreError, match="unsafe permissions"):
+        LocalArtifactStore(root)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission semantics required")
+def test_read_rejects_permissive_blob_mode(tmp_path: Path) -> None:
+    data = b"private"
+    store = LocalArtifactStore(tmp_path / "artefacts")
+    reference = _put(store, data)
+    _blob_path(store, data).chmod(0o644)
+
+    with pytest.raises(ArtefactStoreError, match="unsafe permissions"):
+        store.read(reference, max_bytes=len(data))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink semantics required")
+def test_store_rejects_symlink_root(tmp_path: Path) -> None:
+    target = tmp_path / "target"
+    target.mkdir(mode=0o700)
+    root = tmp_path / "artefacts"
+    root.symlink_to(target, target_is_directory=True)
+
+    with pytest.raises(ArtefactStoreError, match="symlink path component"):
+        LocalArtifactStore(root)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink semantics required")
+def test_store_rejects_user_controlled_symlink_ancestor(tmp_path: Path) -> None:
+    target = tmp_path / "target"
+    target.mkdir(mode=0o700)
+    linked_parent = tmp_path / "linked-parent"
+    linked_parent.symlink_to(target, target_is_directory=True)
+
+    with pytest.raises(ArtefactStoreError, match="symlink path component"):
+        LocalArtifactStore(linked_parent / "artefacts")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX hard-link semantics required")
+def test_read_rejects_blob_with_an_unexpected_hard_link(tmp_path: Path) -> None:
+    data = b"linked"
+    store = LocalArtifactStore(tmp_path / "artefacts")
+    reference = _put(store, data)
+    os.link(_blob_path(store, data), tmp_path / "second-link")
+
+    with pytest.raises(ArtefactStoreError, match="hard-link count"):
+        store.read(reference, max_bytes=len(data))

@@ -9,12 +9,18 @@ from typing import Annotated
 import typer
 
 from patchproof.cli.doctor import collect_doctor_checks
+from patchproof.tasks.loader import ManifestLoadError, load_task_manifest
 
 app = typer.Typer(
     name="patchproof",
     help="Independently verify and evaluate coding-agent patches.",
     no_args_is_help=True,
 )
+task_app = typer.Typer(
+    help="Validate and inspect immutable task inputs.",
+    no_args_is_help=True,
+)
+app.add_typer(task_app, name="task")
 
 
 @app.callback()
@@ -64,6 +70,52 @@ def doctor(
 
     if not all(check.passed for check in checks):
         raise typer.Exit(code=1)
+
+
+@task_app.command("validate")
+def validate_task(
+    manifest_path: Annotated[
+        Path,
+        typer.Argument(
+            help="Task manifest in YAML or JSON format.",
+        ),
+    ],
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable validation metadata."),
+    ] = False,
+) -> None:
+    """Validate a task manifest and report its immutable identities."""
+
+    try:
+        loaded = load_task_manifest(manifest_path)
+    except ManifestLoadError as error:
+        if json_output:
+            typer.echo(json.dumps({"ok": False, "error": str(error)}, sort_keys=True))
+        else:
+            typer.echo(f"INVALID: {error}", err=True)
+        raise typer.Exit(code=2) from error
+
+    summary = {
+        "base_commit": loaded.manifest.repository.base_commit,
+        "canonicalization_version": loaded.canonicalization_version,
+        "manifest_hash": loaded.manifest_hash,
+        "ok": True,
+        "repository_url": loaded.manifest.repository.repository_url,
+        "revision": loaded.manifest.revision,
+        "source_hash": loaded.source_hash,
+        "task_id": loaded.manifest.task_id,
+        "test_command_count": len(loaded.manifest.original_test_commands),
+    }
+    if json_output:
+        typer.echo(json.dumps(summary, sort_keys=True))
+        return
+
+    typer.echo(f"VALID task {loaded.manifest.task_id} revision {loaded.manifest.revision}")
+    typer.echo(f"manifest hash: {loaded.manifest_hash}")
+    typer.echo(f"source hash: {loaded.source_hash}")
+    typer.echo(f"base commit: {loaded.manifest.repository.base_commit}")
+    typer.echo(f"test commands: {len(loaded.manifest.original_test_commands)}")
 
 
 if __name__ == "__main__":

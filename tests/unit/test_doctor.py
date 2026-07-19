@@ -80,6 +80,7 @@ def test_artifact_directory_is_created_owner_only(tmp_path: Path) -> None:
     check = doctor._check_artifact_directory(artifact_dir)
 
     assert check.passed is True
+    assert (artifact_dir / "blobs").is_dir()
     if os.name == "posix":
         assert artifact_dir.stat().st_mode & 0o777 == 0o700
 

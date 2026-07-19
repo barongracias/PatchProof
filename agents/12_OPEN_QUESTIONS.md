@@ -142,6 +142,10 @@ the first release.
 ## Q-008 — What should be the canonical storage format?
 
 **Status:** Open  
+**Partial decision:** [ADR-015](13_DECISION_LOG.md#adr-015--canonical-task-input-identity-version-1)
+freezes the first task-input canonicalization and hashing algorithm. Exact run-directory finalization,
+retention operations, migrations, concurrency, and the need for a SQLite index remain unresolved.
+
 **Accepted boundary:** ADR-006 fixes local versioned files as canonical and permits
 only a rebuildable SQLite index; this question covers the exact file schemas,
 layout, atomic-write protocol, and whether the optional index is needed.  
@@ -152,7 +156,11 @@ published result bundles remain usable without a service.
 append-only JSONL for event streams, and content-addressed files for patches, logs,
 reports, and large payloads. Use atomic local writes and manifest hashes. A local
 SQLite database may be a rebuildable query index, not the sole provenance source;
-no managed database is needed for the MVP.  
+no managed database is needed for the MVP. Until a coordination protocol is
+selected and tested, permit only one active control-plane process per artefact root
+and require callers to serialize store access; shared-writer and cross-process use
+is unsupported.
+
 **Evidence needed:** Representative trace/log sizes; crash and resume behavior;
 concurrent-run requirements; query patterns; migration prototype; hash and atomic-
 write tests; performance of rebuilding an optional index from canonical artefacts.  

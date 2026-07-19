@@ -309,6 +309,40 @@ provider that external manifests cannot address.
 excluded-task evidence demonstrates need, and a concrete acquisition or builder
 design meets the threat model without weakening provenance or isolation.
 
+## ADR-015 — Canonical task-input identity version 1
+
+**Decision:** Accept hand-authored task manifests as bounded UTF-8 YAML or JSON, validate them against
+strict schema version `"1"`, and calculate semantic identity from `canonical-json-v1`. That algorithm
+serializes the validated model—with defaults and explicit nulls—using UTF-8, sorted object keys, no
+insignificant whitespace, and no non-finite numbers, then prefixes the lowercase SHA-256 digest with
+`sha256:`. Preserve and separately hash the exact source bytes. Reject duplicate mapping keys, YAML
+anchors/aliases, unknown fields, and values outside the JSON data model.
+
+**Status:** Accepted
+
+**Date:** 2026-07-20
+
+**Context:** Task revisions need stable semantic identities across human-friendly YAML and generated
+JSON without losing the exact submitted representation. Hashing raw YAML would make comments and key
+order semantic, while accepting ambiguous parser behaviour or silently discarded fields would weaken
+reproducibility. The hash algorithm becomes a persisted compatibility boundary as soon as candidate
+patches and verification runs reference it.
+
+**Rationale:** Validation before hashing makes equivalent supported representations converge on one
+task identity, while a separate source hash and retained bytes preserve auditability. A small named
+algorithm is straightforward to test and migrate without claiming conformance to a broader canonical
+JSON standard.
+
+**Consequences:** Meaning-preserving whitespace and key-order changes do not create a task revision;
+schema defaults, parser rules, and canonicalization changes can. Manifests cannot use YAML anchors or
+non-JSON YAML types. Any future algorithm change requires a new canonicalization version, explicit
+migration lineage, and preservation of old bytes and hashes. This decision does not yet settle the
+complete run-directory layout or whether a rebuildable SQLite index is useful.
+
+**Conditions for revisiting:** Cross-language interchange, migration evidence, or a demonstrated
+canonicalization defect requires a replacement algorithm. Existing identifiers remain immutable and
+the replacement receives a new version rather than silently changing version 1.
+
 ## ADR template
 
 ```markdown

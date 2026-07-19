@@ -1,7 +1,8 @@
 # Security and sandboxing
 
-Status: proposed threat model and MVP controls. This document describes minimum
-requirements, not a claim that the current scaffold implements them.
+Status: accepted threat model and proposed MVP controls. This document describes
+minimum requirements, not a claim that the current Phase 1 increment implements
+every control. The Docker execution profile remains pending.
 
 ## Security position
 

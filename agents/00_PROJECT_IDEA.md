@@ -125,7 +125,7 @@ PatchProof must be able to say “inconclusive” or abstain when the repository
 The project aims to produce the following public artefacts, subject to licensing and dataset-redistribution constraints:
 
 1. **Open-source repository** — typed, tested code; context documents; task and experiment schemas; example configurations; and contributor guidance.
-2. **Benchmark results** — reproducible, versioned measurements on a disclosed task subset, including uncertainty, exclusions, invalid runs, latency, token use, API cost where available, and compute cost. No benchmark results exist at the scaffold stage.
+2. **Benchmark results** — reproducible, versioned measurements on a disclosed task subset, including uncertainty, exclusions, invalid runs, latency, token use, API cost where available, and compute cost. No PatchProof benchmark results exist yet.
 3. **Technical report** — methodology, related-work verification, failure taxonomy, experimental design, results, threats to validity, and lessons from real use.
 4. **CLI** — local commands for environment diagnostics, task validation, verification, experiment execution, and report inspection as those capabilities are implemented.
 5. **GitHub Action** — a later thin integration over the verified core, not a separate implementation of verification logic.

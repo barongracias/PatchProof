@@ -1,8 +1,15 @@
 # Data model and conceptual schemas
 
-Status: proposed MVP contracts. These schemas define meaning and provenance
-before production Python models are written. They intentionally avoid committing
-to a class hierarchy or database schema.
+Status: authoritative MVP contracts. A strict Phase 1 subset of `TaskManifest`,
+`RepositorySpec`, `PatchCandidate`, `VerificationRun`, `ExecutionResult`, and
+`TestResult` is implemented in `patchproof.tasks.models` and
+`patchproof.sandbox.models`. The conceptual contracts remain broader than that
+first implementation and still guide additive schema work; they do not prescribe
+a database schema or large class hierarchy.
+
+Task manifest schema version `"1"` and canonicalization version
+`"canonical-json-v1"` are the first persisted input contracts. See ADR-015 in
+[13_DECISION_LOG.md](13_DECISION_LOG.md).
 
 ## Shared conventions
 

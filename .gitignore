@@ -22,7 +22,7 @@ build/
 
 # PatchProof runtime data and experiment artefacts
 .patchproof/
-artifacts/
+/artifacts/
 experiments/results/*
 !experiments/results/README.md
 
@@ -31,4 +31,3 @@ experiments/results/*
 .idea/
 .vscode/
 *.swp
-

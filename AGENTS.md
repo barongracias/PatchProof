@@ -7,7 +7,9 @@ verification report. It verifies patches; it is not a general patch-generation a
 
 ## Current phase
 
-The project is in **early architecture and deterministic harness scaffolding**. Do not mistake
+The project is in **Phase 1: deterministic execution foundation**. Immutable task schemas, manifest
+validation/hashing, local content-addressed blobs, and execution record schemas exist; Git
+acquisition, patch application, and constrained Docker execution are still pending. Do not mistake
 interfaces or plans for implemented capability, and do not claim benchmark or evaluation results
 that have not actually been measured.
 
@@ -35,6 +37,7 @@ a recorded decision narrows them; resolve inconsistencies by updating all affect
 ```bash
 uv sync --extra dev
 uv run patchproof doctor
+uv run patchproof task validate path/to/task.yaml
 uv run ruff format --check .
 uv run ruff check .
 uv run mypy src tests

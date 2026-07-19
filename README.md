@@ -5,7 +5,9 @@ designed to reproduce a repository at a known base commit, apply a candidate pat
 evidence beyond the visible test suite, analyse an optional trajectory, and produce a
 verification report with a calibrated patch-risk assessment.
 
-> **Status:** early architecture and deterministic harness scaffold. Patch execution, agent
+> **Status:** Phase 1 deterministic-foundation work is in progress. Versioned task-input schemas,
+> safe manifest loading, canonical hashing, content-addressed local blobs, execution-record schemas,
+> and environment diagnostics are implemented. Repository acquisition, patch execution, agent
 > integrations, verification modules, risk scoring, and benchmark evaluation are not implemented.
 > **No benchmark results exist yet.** This repository makes no performance or correctness claims.
 
@@ -20,7 +22,8 @@ verification report with a calibrated patch-risk assessment.
 6. Aggregate findings into a calibrated risk assessment and evidence-backed report.
 7. Persist raw artefacts and structured experiment metadata for reproduction and comparison.
 
-The current scaffold implements only configuration and the `patchproof doctor` environment check.
+The current implementation can validate immutable task manifests and inspect local prerequisites. It
+does not yet execute repository code or decide whether a patch is correct.
 
 ## Scope and non-goals
 
@@ -45,6 +48,7 @@ The package layout mirrors those boundaries:
 
 ```text
 src/patchproof/
+├── artifacts/     # Content-addressed local evidence blobs
 ├── agents/        # Agent and verifier adapters
 ├── tasks/         # Task manifests and repository specifications
 ├── sandbox/       # Isolated execution contracts
@@ -53,7 +57,8 @@ src/patchproof/
 ├── traces/        # Trajectory ingestion and normalisation
 ├── risk/          # Risk features, calibration, and policy
 ├── reports/       # Static report rendering
-└── cli/           # Command-line entry points
+├── cli/           # Command-line entry points
+└── serialization.py # Canonical record identity helpers
 ```
 
 ## Local installation
@@ -65,6 +70,7 @@ using anything except trusted fixtures.
 ```bash
 uv sync --extra dev
 uv run patchproof doctor
+uv run patchproof task validate path/to/task.yaml
 ```
 
 Configuration uses `PATCHPROOF_`-prefixed environment variables. PatchProof never auto-loads a
@@ -96,8 +102,8 @@ uv run ruff format .
 
 ## Current roadmap
 
-- Establish deterministic repository checkout, patch application, Docker execution, and baseline
-  evidence capture.
+- Complete Phase 1 with curated repository checkout, exact patch application, constrained Docker
+  execution, and baseline/candidate evidence capture.
 - Add one patch-producing agent adapter with a normalised, loss-aware trajectory format.
 - Curate a provenance-complete candidate patch corpus.
 - Add edit-integrity, regression, strengthened-test, mutation, and trace verification modules.

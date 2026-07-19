@@ -163,6 +163,7 @@ provider implementation.
 
 | Package | Owns | Must not own |
 |---|---|---|
+| `artifacts` | Immutable content-addressed blobs, validated logical references, local integrity checks | Task semantics, report claims, untrusted archive extraction by default |
 | `tasks` | Manifest validation, repository coordinates, input hashing, task provenance | Checkout side effects, agent calls, risk decisions |
 | `sandbox` | Checkout/worktree lifecycle, patch application, container invocation, limits, command results | Behavioural interpretation, report prose, provider APIs |
 | `context` | Diff-aware repository indexing, bounded context bundles, source references | Hidden benchmark data, patch modification, final risk policy |
@@ -241,6 +242,12 @@ outputs are stored as blobs referenced by digest. Metadata records use repositor
 relative or store-relative locations, never developer-machine absolute paths.
 Raw and rendered artefacts must be distinguishable. Retention, redaction, and
 safe artefact extraction are security concerns, not merely storage details.
+
+The first `LocalArtifactStore` increment supports one active control-plane process
+per store root, and callers must serialize access. Shared-writer and cross-process
+coordination are unsupported until Q-008 is resolved with tested locking or an
+equivalent atomic no-replace protocol. Parallel experiment execution must not use
+one root until that contract exists.
 
 ## Local and future managed execution
 

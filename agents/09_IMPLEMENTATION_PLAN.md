@@ -2,7 +2,7 @@
 
 ## Planning principles
 
-PatchProof is currently in the **early architecture and harness-scaffold phase**.
+PatchProof is currently in **Phase 1: repository and deterministic execution foundation**.
 This plan advances a single reproducible Python/pytest experiment before adding
 product breadth. Each phase has an evidence-based exit criterion; completing files
 or demos alone does not complete a phase. The intended cadence is roughly six
@@ -23,6 +23,13 @@ The sequencing rules are:
 ## Phase 1 — Repository and deterministic execution foundation
 
 **Indicative cadence:** Weekend 1.
+
+**Implementation status (2026-07-20): In progress.** The first increment implements
+strict version-1 task and execution records, duplicate-safe YAML/JSON loading,
+canonical task hashing, content-addressed owner-only local blob storage, and a
+`patchproof task validate` command. Repository acquisition, patch application,
+Docker execution, test-result parsing, adversarial integration fixtures, and the
+repeatability exit gate remain open; Phase 1 is not complete.
 
 ### Objectives
 

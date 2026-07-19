@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -13,6 +12,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from patchproof.artifacts import ArtefactStoreError, LocalArtifactStore
 from patchproof.config import ConfigurationError, load_settings
 
 _DEFAULT_TIMEOUT_SECONDS = 5.0
@@ -88,42 +88,11 @@ def _run_version_command(command: list[str], timeout_seconds: float) -> DoctorCh
 
 
 def _check_artifact_directory(path: Path) -> DoctorCheck:
-    current = Path(path.anchor) if path.is_absolute() else Path.cwd()
-    path_parts = path.parts[1:] if path.anchor else path.parts
-    for part in path_parts:
-        current /= part
-        if current.is_symlink():
-            return DoctorCheck(
-                name="artifact directory",
-                passed=False,
-                detail=f"{path}: symlink component is not allowed ({current})",
-            )
-
     try:
-        path.mkdir(parents=True, exist_ok=True, mode=0o700)
-        metadata = path.lstat()
-        if not stat.S_ISDIR(metadata.st_mode):
-            return DoctorCheck(
-                name="artifact directory",
-                passed=False,
-                detail=f"{path}: path is not a directory",
-            )
-        if hasattr(os, "getuid") and metadata.st_uid != os.getuid():
-            return DoctorCheck(
-                name="artifact directory",
-                passed=False,
-                detail=f"{path}: directory is not owned by the current user",
-            )
-        mode = stat.S_IMODE(metadata.st_mode)
-        if os.name == "posix" and mode & 0o7077:
-            return DoctorCheck(
-                name="artifact directory",
-                passed=False,
-                detail=f"{path}: unsafe permissions {mode:#05o}; require owner-only access",
-            )
-        with tempfile.NamedTemporaryFile(dir=path, prefix=".doctor-", delete=True):
+        store = LocalArtifactStore(path)
+        with tempfile.NamedTemporaryFile(dir=store.root, prefix=".doctor-", delete=True):
             pass
-    except OSError as error:
+    except (ArtefactStoreError, OSError) as error:
         return DoctorCheck(
             name="artifact directory",
             passed=False,

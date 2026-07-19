@@ -11,7 +11,9 @@ Before external publication or using a claim to justify an irreversible design c
 3. record an access date and stable citation in a dedicated bibliography or technical report; and
 4. distinguish what the source demonstrates from PatchProof's interpretation.
 
-`TODO: verify source` marks evidence that is plausible or commonly discussed but has not yet been checked for this repository. Do not remove the marker merely because a claim sounds familiar. No PatchProof benchmark result exists at the current scaffold stage.
+`TODO: verify source` marks evidence that is plausible or commonly discussed but has not yet been
+checked for this repository. Do not remove the marker merely because a claim sounds familiar. No
+PatchProof benchmark result exists yet.
 
 ## SWE-bench and SWE-bench Verified
 
