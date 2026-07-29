@@ -167,10 +167,17 @@ repository code runs as the same UID and can write the reserved file. JUnit is
 therefore structured framework-reported evidence rather than an independent
 oracle.
 
-This path begins from an already loaded task, stored patch, running
-`VerificationRun`, and successful typed acquisition outcome. Acquisition and
-execution components exist, but one public command does not yet compose every input,
-lifecycle transition, finding, risk assessment, and report. Production HTTPS
+This path begins from an already loaded task, stored patch, factory-produced and
+boundary-revalidated running `VerificationRun`, and successful typed acquisition
+outcome. The factory binds a caller-asserted clean verifier source revision,
+canonical runner-owned configuration, task revision, candidate, image digest,
+module/risk-policy state, and caller-asserted tool versions; it derives both
+hashes instead of accepting them from a caller. `OriginalTestRunner` strictly
+revalidates the complete bundle, rederives its input from the supplied
+task/candidate/configuration, and refuses a raw run record. Acquisition and
+execution components exist, but one public
+command does not yet compose every input, lifecycle transition, finding, risk
+assessment, and report. Production HTTPS
 acquisition has adversarial fake-runner coverage; real-Git integration uses a
 separate local fixture handle that cannot be selected by a production manifest.
 The Docker lifecycle has extensive fake-client tests, but no live container run
@@ -180,9 +187,12 @@ has been measured against a locally available pinned image.
 
 1. **Ingest and freeze inputs.** Validate the task manifest, resolve the base
    commit, normalise the candidate diff, record the issue verbatim, hash all
-   inputs, capture the verifier configuration, and create an invocation-specific
-   `VerificationRun`. Do not expose benchmark gold patches or hidden-test outcomes
-   to verification components.
+   inputs, capture the verifier configuration, derive its versioned hash and the
+   wider verification-input hash, and create an invocation-specific
+   `VerificationRun`. A source identity declared dirty is rejected; cleanliness
+   itself remains asserted until a trusted source inspector is implemented. Do
+   not expose benchmark gold patches or hidden-test
+   outcomes to verification components.
 2. **Prepare an immutable base.** Fetch or use an approved repository store,
    verify the requested full commit object ID, create clean isolated control
    repositories, and select
@@ -233,6 +243,25 @@ An experiment run repeats this sequence for a frozen task set and configuration.
 Repetitions use explicit seeds and keep task variance distinct from stochastic
 run variance.
 
+### Human-facing stage projection
+
+CLI progress and reports must derive seven presentation stages from the execution
+records: **Inputs** (step 1), **Prepare** (step 2), **Baseline** (step 3),
+**Candidate** (steps 4–5), **Verification** (steps 6–10), **Assessment** (step 11),
+and **Report** (step 12). A stage is shown as `waiting`, `running`, `complete`,
+`attention`, `stopped`, or `not_run`. This projection is for navigation and does
+not replace component-specific lifecycle or failure states. In particular, stage
+completion never asserts patch correctness; only the separate versioned risk
+policy emits `accept`, `flag`, `abstain`, or `inconclusive`.
+
+Both CLI and report rendering must consume the same summary projection. The default
+view shows one line per stage, then the policy outcome, evidence coverage, at most
+three key reasons, counts for additional adverse, missing, or conflicting
+evidence, the logical report path, and one next action. Concise evidence sections
+form the next level; commands, logs, hashes, full traces, and provenance stay in
+linked appendices or raw artefacts. The summary cannot suppress the presence or
+count of material adverse or incomplete evidence merely to stay short.
+
 ## Module boundaries
 
 The intended `src/patchproof/` packages have the following responsibilities.
@@ -249,8 +278,8 @@ provider implementation.
 | `verification` | Test selection/generation workflow, test validation, regression, mutation, coverage and edit-integrity modules | Global policy thresholds, agent-provider logic |
 | `traces` | Trace ingestion, event normalisation, ordering checks and process features | Replaying arbitrary commands by default, patch correctness verdicts |
 | `risk` | Feature contract, missingness handling, calibrated aggregation and decision policy | Running tests, inventing findings, hiding uncertainty |
-| `reports` | Report assembly and Markdown/static-HTML rendering from stored records | Re-running checks, changing scores, unsupported claims |
-| `cli` | User-facing commands, configuration resolution, progress and exit status | Domain logic beyond composition |
+| `reports` | Report assembly and accessible offline Markdown/static-HTML rendering from stored records | Re-running checks, changing scores, unsupported claims |
+| `cli` | Progressive stage status, commands, configuration resolution, and exit status | Domain logic beyond composition or default raw-log dumping |
 
 Cross-cutting schema definitions may live in a small shared module once the
 conceptual schemas stabilise. Avoid a generic `utils` module: common code should
@@ -342,6 +371,27 @@ When execution-tree removal is unsafe or fails, the typed in-process error retai
 a runtime-only workspace lease so the caller can retry bounded removal after
 independently establishing container absence; that lease and its host path never
 enter persisted evidence.
+
+The runner-owned `OriginalTestHarnessConfiguration` is strict and immutable, with
+no dedicated host-path, socket, environment, or credential fields. Its bounded
+free-form labels and warnings still require trusted-producer sanitisation. It
+covers the requested sandbox, UID/GID, writable tmpfs and explicit validated
+shared-memory allocation, patch-read bound, runner version, and all pytest JUnit
+parser limits. Fixed environment, command-instrumentation, and result-path
+semantics are not separate configuration fields; the runner version and verifier
+source identity bind them transitively. `VerificationInputIdentity` additionally binds the task revision,
+candidate identity and format, caller-asserted clean verifier revision,
+configuration hash, image, module schedule, evidence-only policy, and canonical
+caller-asserted tool versions.
+Both preimages carry explicit identity and canonicalization versions. They are
+available as canonical records from the factory, but a durable run record/store is
+still absent.
+
+This narrow configuration does not claim that injected acquisition,
+materialisation, export, cleanup, Docker-control, or trusted-tool services used
+settings that the runner cannot inspect. Their existing evidence remains separate;
+binding those policies into a persisted run manifest is intentionally deferred to
+the Q-008 run-store slice.
 
 The first `LocalArtifactStore` increment supports one active control-plane process
 per store root, and callers must serialize access. Shared-writer and cross-process

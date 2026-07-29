@@ -4,7 +4,9 @@ Status: authoritative MVP contracts. Strict Phase 1 records now cover
 `TaskManifest`, `RepositorySpec`, `PatchCandidate`, `VerificationRun`, Git
 acquisition attempts and success metadata, base/candidate workspace identity,
 tracked-content export metadata and manifests, `ExecutionResult`, `TestResult`,
-and the paired original-test batch index. The conceptual contracts remain broader
+the runner-owned `OriginalTestHarnessConfiguration`,
+`VerificationInputIdentity`, and the paired original-test batch index. The
+conceptual contracts remain broader
 than the implemented execution slice and still guide additive schema work; they
 do not prescribe a database schema or large class hierarchy.
 
@@ -326,8 +328,10 @@ findings, risk assessment, and report, and is distinct from both a patch-produci
 
 - `schema_version`, opaque `verification_run_id`, `task_id`,
   `task_manifest_hash`, `candidate_id`, base commit, and patch hash;
-- verifier source revision and clean/dirty state, harness configuration hash,
+- verifier source revision and clean/dirty state, harness-configuration hash,
   module schedule, and risk-policy version;
+- verification-input hash; new factory-created records also require the supported
+  harness-configuration and verification-input identity versions;
 - environment image digest, sandbox-policy version, tool versions, and random
   seeds used by model-dependent modules;
 - `started_at`, terminal timestamp when known, duration when terminal, run status,
@@ -343,10 +347,16 @@ findings, risk assessment, and report, and is distinct from both a patch-produci
 - final `risk_assessment_id` and `report_id` when those stages complete.
 
 **Identity and hashing.** `verification_run_id` identifies an invocation and is
-never content-derived. A separate `verification_input_hash` covers the immutable
-task revision, candidate, verifier configuration, module versions, environment,
-sandbox policy, and seeds. Repeated invocations share the input hash but retain
-distinct IDs.
+never content-derived. The canonical construction factory accepts neither content
+hash. It hashes a versioned `OriginalTestHarnessConfiguration`, then hashes a
+versioned `VerificationInputIdentity` covering the immutable task revision,
+candidate, caller-asserted clean verifier source, configuration hash,
+module/risk-policy state, environment, sandbox policy, caller-asserted tools, and
+seeds. Repeated invocations share the input hash but retain distinct IDs. New
+factory records carry both supported identity versions. Legacy-shaped version-1
+records without either version field remain loadable for compatibility, but their
+hashes are untrusted and they cannot enter the runner construction boundary.
+Unknown or partially present identity versions are rejected.
 
 **Provenance.** Preserve the effective redacted configuration, source revision,
 host capability summary, every child terminal state, resume history, and artefact
@@ -356,6 +366,58 @@ absent run.
 **Serialisation and versioning.** Canonical JSON plus an append-only attempt or
 state-transition ledger. Finalisation validates referenced records and writes
 atomically; resuming never rewrites earlier attempts.
+
+## `OriginalTestHarnessConfiguration` and `VerificationInputIdentity`
+
+**Purpose.** These strict, immutable records make the implemented original-test
+construction boundary independently hashable without dedicated host-path, socket,
+environment, or credential fields. Bounded free-form labels and warnings still
+require trusted-producer sanitisation. The factory returns both canonical preimages with its running
+`VerificationRun`; `OriginalTestRunner` requires that bundle and an exactly equal
+runner configuration.
+
+**Caller-selectable runner configuration fields.**
+
+- schema, identity, canonicalization, and original-test runner versions;
+- complete requested `SandboxIdentity`;
+- non-root UID/GID, writable tmpfs bytes, and the explicit shared-memory
+  allocation validated against the shared Docker derivation;
+- candidate-patch read limit; and
+- pytest JUnit parser name/version plus byte, element, testcase, suite, and depth
+  limits.
+
+The configuration rejects runtime network access, non-zero additional swap,
+tmpfs larger than memory, a mismatched shared-memory allocation, and unsorted,
+duplicate, or incomplete required capability warnings. All runner-owned settings
+that a caller can select through the construction boundary are present in canonical
+JSON even when a runtime helper supplied their values. Fixed environment,
+command-instrumentation, and result-path semantics are not independently
+enumerated; they are bound transitively by the runner version and verifier source
+identity.
+
+**Verification-input fields.** Task ID/revision/manifest hash; candidate ID, base,
+patch hash and format; caller-asserted clean verifier revision and provenance
+quality; harness hash; fixed
+`original-tests` schedule and evidence-only policy; environment-image digest;
+sandbox-policy version; canonical caller-asserted tool versions and provenance
+quality; deterministic empty seed set; and source agent-run ID when present. Tool
+versions are sorted by unique name before hashing. A source identity declared
+dirty is rejected; actual Git cleanliness is not yet measured at this boundary.
+
+**Boundary and deferrals.** These records do not yet attest to acquisition,
+workspace-runtime/export, cleanup, Docker-control, or trusted-executable settings
+hidden behind injected services. Verifier-source cleanliness and tool versions
+are also asserted inputs until trusted collectors exist. Existing component evidence retains those facts
+where supported. Their cross-record binding, durable run persistence, atomic
+finalisation, and migration remain part of Q-008; no current code should claim
+full harness repeatability from the runner-owned hash alone.
+
+**Human-facing projection.** Future renderers must derive `Inputs`, `Prepare`, `Baseline`,
+`Candidate`, `Verification`, `Assessment`, and `Report` stages from the run and
+its child records. Presentation status is limited to `waiting`, `running`,
+`complete`, `attention`, `stopped`, or `not_run`. It is not stored as a replacement
+for the authoritative lifecycle states, and `complete` must never be interpreted
+as patch correctness.
 
 ## `TraceEvent`
 
@@ -603,7 +665,10 @@ one candidate patch; Markdown or HTML is a rendering of this record.
 - referenced baseline/candidate `ExecutionResult` and `TestResult` records;
 - ordered finding IDs, evidence-coverage summary, and `risk_assessment_id`;
 - run status, limitations, generated timestamp, and artefact manifest digest;
-- report provenance and renderer-independent structured summary.
+- report provenance and a renderer-independent structured summary containing the
+  policy outcome, evidence coverage, derived seven-stage overview, at most three
+  ordered key reasons, counts for additional adverse, missing, or conflicting
+  evidence, a logical report reference, and one next action.
 
 **Optional fields**
 
@@ -622,8 +687,11 @@ claim that an unrun check passed or that correctness was measured without a
 ground-truth evaluation.
 
 **Serialisation and versioning.** Canonical JSON is authoritative; Markdown and
-static HTML are deterministic renderings with renderer versions. Corrections
-supersede rather than overwrite published reports.
+static HTML are deterministic renderings with renderer versions. A rerender
+preserves summary semantics, reason ordering, evidence links, and `report_id`.
+Static HTML remains offline-capable without JavaScript and uses semantic,
+non-colour-only status cues. Corrections supersede rather than overwrite published
+reports.
 
 ## `RiskAssessment`
 

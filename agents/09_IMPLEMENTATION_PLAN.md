@@ -24,7 +24,7 @@ The sequencing rules are:
 
 **Indicative cadence:** Weekend 1.
 
-**Implementation status (2026-07-28): In progress.** The current increment implements
+**Implementation status (2026-07-29): In progress.** The current increment implements
 strict version-1 task and execution records, duplicate-safe YAML/JSON loading,
 canonical task hashing, content-addressed owner-only local blob storage, and a
 `patchproof task validate` command. It now also implements bounded trusted-tool
@@ -37,6 +37,17 @@ captured JUnit, diff, and export evidence; incremental partial-failure indexes t
 link acquisition, materialisation, exports, and completed executions; and doctor
 checks for the explicit runtime, Git executable, Docker executable, Unix socket,
 and isolated Docker configuration.
+
+The latest foundation slice also removes caller-supplied run hashes from the
+production construction path. A strict original-test configuration with no
+dedicated host-path or credential fields captures every caller-selectable setting
+accepted by that runner; fixed environment and instrumentation behavior is bound
+transitively by its runner/source versions. A canonical factory derives
+its hash and the wider verification-input hash from validated task/candidate,
+caller-asserted clean source, image, policy, and tool-version identities. The
+runner strictly revalidates and rederives the bundle against its actual inputs.
+Trusted source/tool collectors, injected service policies, and durable lifecycle
+storage are not yet covered and remain explicit Q-008 work.
 
 Production acquisition policy and failure handling are covered through a fake Git
 runner. Actual-Git integration tests use a separate test-only local repository
@@ -75,7 +86,9 @@ independently measured container-process interval.
 ### Deliverables
 
 - Versioned conceptual schemas implemented for `TaskManifest`, `RepositorySpec`,
-  `PatchCandidate`, `VerificationRun`, `ExecutionResult`, and `TestResult`.
+  `PatchCandidate`, `OriginalTestHarnessConfiguration`,
+  `VerificationInputIdentity`, `VerificationRun`, `ExecutionResult`, and
+  `TestResult`.
 - Manifest loader with validation, canonical serialization, hashing, and helpful
   errors.
 - Git checkout/worktree service enforcing the curated HTTPS-only acquisition
@@ -161,7 +174,10 @@ independently measured container-process interval.
   `incomplete`, `failed`, and `abstained` outcomes.
 - Trace normalizer with unknown-event preservation and schema-version migration
   tests.
-- Replay/inspection command that can summarize an agent run without rerunning it.
+- Summary-first replay/inspection command that can inspect an agent run without
+  rerunning it: default output shows terminal status, trace coverage, missing
+  telemetry, at most three warnings, and a raw-trace reference; full events
+  require an explicit verbose or machine-readable mode.
 
 ### Dependencies
 
@@ -279,8 +295,9 @@ Phase 4 work.
   equivalent-mutant, timeout, and applicability records.
 - Fixed, inspectable risk aggregation policy that preserves conflicting/missing
   evidence and can abstain.
-- Static Markdown report first, with report fixtures and optional HTML rendering
-  chosen through the open-question process.
+- Static Markdown report first, using the seven-stage progressive-disclosure
+  contract and fixtures for all policy outcomes plus partial failure; optional
+  HTML remains a pure offline renderer chosen through the open-question process.
 
 ### Dependencies
 
@@ -299,6 +316,9 @@ Phase 4 work.
 
 - A development task produces a report whose every material conclusion links to a
   command result, diff fact, claim source, or validated test artefact.
+- Report fixtures prove summary-to-raw-evidence reachability and preserve outcome,
+  stage statuses, reason ordering, evidence links, and report identity across
+  Markdown and any enabled static-HTML renderer.
 - Known infrastructure failures and invalid/flaky tests cannot become patch-failure
   findings under automated tests.
 - Deterministic-only mode works without credentials; model-dependent modules expose
@@ -383,7 +403,8 @@ Phase 4 work.
 ### Deliverables
 
 - Stable CLI workflow from task/candidate inputs to artefact bundle and static
-  report, including actionable errors and machine-readable exit policy.
+  report, including one-line stage progress, a concise outcome summary, actionable
+  errors, opt-in detail, and machine-readable exit policy.
 - Reproducible demo using redistributable fixtures rather than hidden benchmark
   oracle material.
 - Optional GitHub Action in manual or non-blocking advisory mode, only after its
@@ -414,6 +435,9 @@ Phase 4 work.
 
 - A new user can run the documented local demo and obtain a report with traceable
   evidence and no hidden manual step.
+- A new user can navigate the seven stages without reading raw logs, while
+  material adverse, missing, and conflicting evidence remains visible in the
+  summary and reachable through accessible offline links.
 - Published benchmark claims link to reproducible configurations and clearly state
   uncertainty, task population, exclusions, and threats to validity.
 - Pilot feedback and product metrics, if collected, have explicit denominators and

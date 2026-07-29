@@ -21,6 +21,17 @@ running anonymous adversarial submissions on a contributor's everyday workstatio
 or for providing a multi-tenant public service. Stronger isolation is required
 before those use cases.
 
+The original-test construction records have no dedicated host-path, Docker-socket,
+configuration-directory, executable-path, ambient-environment, credential,
+callable, ownership-token, or runtime-workspace fields. Bounded free-form policy
+labels, warnings, and tool versions are still trusted-producer inputs and must be
+sanitised before construction; their schema alone cannot prove that arbitrary text
+contains no sensitive value. UID/GID remain included because they change container
+permissions. Trusted executable content identities, verifier-source cleanliness,
+tool versions, and injected acquisition/workspace/export policies require separate
+observed evidence; the runner-owned configuration must not be presented as
+attesting to those facts or opaque services.
+
 Security failures must be distinguished from verification results. An environment
 failure, timeout, OOM kill, or denied network request is not automatically evidence
 that a candidate patch is incorrect.
@@ -236,7 +247,9 @@ deadline, terminates the bounded host client process group, and sends an explici
 Docker `KILL` before inspecting state. It does not yet compose the 20-minute phase
 or 45-minute full-run deadlines, and it does not provide the target graceful
 container shutdown interval. Those missing outer deadlines are capability gaps,
-not permission to report a hung run as completed.
+not permission to report a hung run as completed. The versioned runner-owned
+configuration records its per-command sandbox deadline but does not invent
+unenforced phase/run deadline fields.
 
 ### Malicious tests
 

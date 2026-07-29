@@ -112,6 +112,14 @@ class DockerRequestError(ValueError):
     """Raised when a Docker execution request cannot satisfy the sandbox contract."""
 
 
+def derive_writable_shm_bytes(tmpfs_bytes: int) -> int:
+    """Derive Docker's bounded writable ``/dev/shm`` allocation."""
+
+    if isinstance(tmpfs_bytes, bool) or not isinstance(tmpfs_bytes, int) or tmpfs_bytes <= 0:
+        raise DockerRequestError("tmpfs size must be a positive integer")
+    return min(tmpfs_bytes, _MAX_SHM_BYTES)
+
+
 class DockerTerminalReason(StrEnum):
     """Primary terminal classification for one container invocation."""
 
@@ -279,7 +287,7 @@ class DockerExecutionRequest:
     def shm_bytes(self) -> int:
         """Return the explicit writable ``/dev/shm`` allocation."""
 
-        return min(self.tmpfs_bytes, _MAX_SHM_BYTES)
+        return derive_writable_shm_bytes(self.tmpfs_bytes)
 
     def __post_init__(self) -> None:
         validate_digest_pinned_image_reference(self.image)

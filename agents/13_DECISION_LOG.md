@@ -536,6 +536,107 @@ open in Q-008.
 immutable deployment boundary, or a versioned materialisation policy record closes
 the current provenance gap without exposing host paths.
 
+## ADR-020 — Progressive-disclosure CLI and static report presentation
+
+**Decision:** Present verification through seven shared stages—Inputs, Prepare,
+Baseline, Candidate, Verification, Assessment, and Report—with stage status limited
+to `waiting`, `running`, `complete`, `attention`, `stopped`, or `not_run`. Reveal
+information in four levels: one-line stage progress; a concise outcome summary;
+linked evidence sections; and appendices or raw artefacts. The summary always
+includes the separate policy outcome, evidence coverage, at most three key reasons
+plus counts for additional adverse, missing, or conflicting evidence, the logical
+report path, and one next action.
+
+**Status:** Accepted
+
+**Date:** 2026-07-29
+
+**Context:** Verification can produce enough logs, hashes, traces, findings, and
+provenance to overwhelm a reviewer. ADR-005 selected a CLI and static reports
+before a web UI, but it did not define how those surfaces stay concise without
+hiding limitations.
+
+**Rationale:** A renderer-independent progressive-disclosure projection lets a
+reviewer understand where a run stopped and why before opening detailed evidence.
+Using one projection for CLI, Markdown, and any later static HTML reduces semantic
+drift while retaining complete raw provenance.
+
+**Consequences:** Presentation stages are derived navigation aids, not lifecycle
+states; `complete` never means the patch is correct. The presence and count of
+material adverse, missing, or conflicting evidence remain visible at summary
+level. Detailed logs, configuration, hashes, and traces are opt-in. Markdown is
+first; any later static
+HTML is a pure offline renderer of the same canonical report, works without
+JavaScript, uses semantic navigation and non-colour status cues, and preserves
+outcome, ordering, links, and report identity. A bespoke dynamic frontend remains
+deferred. Q-010 is resolved for renderer order; whether evidence justifies adding
+static HTML remains a later follow-up.
+
+**Conditions for revisiting:** Representative report fixtures or pilot evidence
+show that the seven-stage projection obscures material decisions, that a different
+disclosure boundary improves navigation without hiding evidence, or that a
+dynamic interface solves a measured problem static offline reports cannot.
+
+## ADR-021 — Factory-derived verification identity and runner-owned configuration
+
+**Decision:** Construct new Phase 1 verification runs only through a canonical
+factory that accepts validated task/candidate records, a caller-asserted clean
+verifier source identity, caller-asserted tool versions, and a strict
+`OriginalTestHarnessConfiguration`. The factory accepts neither content hash. It
+derives the versioned configuration hash and wider verification-input hash, while
+issuing a separate opaque invocation ID. `OriginalTestRunner` accepts the
+construction bundle rather than a raw persisted run, strictly revalidates every
+record, rederives the complete input identity against its task/candidate and exact
+configuration, and rejects mismatches.
+
+**Status:** Accepted
+
+**Date:** 2026-07-29
+
+**Context:** `VerificationRun` previously accepted arbitrary
+`harness_configuration_hash` and `verification_input_hash` values, while the
+runner received behavior-affecting sandbox, UID/GID, tmpfs, patch, and JUnit limits
+as unrelated constructor arguments. Tests exercised those interfaces but did not
+establish that either hash described the execution settings.
+
+**Rationale:** Canonical, immutable preimages make repeated semantic inputs
+comparable and eliminate stale or invented hashes at the production construction
+boundary. Explicit identity versions prevent future code from silently assigning
+a new meaning to old hash fields. Keeping an invocation ID outside the preimage
+preserves distinct attempts. Rejecting a source identity declared dirty avoids
+collisions between explicitly acknowledged uncommitted trees until a
+dirty-content digest exists; actual source cleanliness remains unmeasured here.
+
+**Consequences:** The runner-owned configuration includes the complete requested
+sandbox, non-root UID/GID, writable tmpfs and explicit validated shared memory, patch-read
+bound, runner/parser versions, and every JUnit parser limit. It has no dedicated
+host-path, socket, credential, ambient-environment, random-ID, or callable fields;
+bounded free-form labels still require trusted-producer sanitisation. The
+runner's fixed environment, command-instrumentation, and result-path semantics are
+bound transitively by the runner version and verifier source identity rather than
+enumerated as caller-selectable fields. The
+verification input additionally binds task revision, candidate and patch format,
+caller-asserted source revision and tool versions with explicit provenance
+quality, image, fixed original-test schedule, evidence-only policy, and source
+agent run when present. Direct `VerificationRun` validation remains available for
+loading records, but is not a trusted creation path.
+
+Adding the two version fields is backward-compatible for legacy-shaped version-1
+records: both may be absent together, but such hashes are untrusted and cannot be
+used by `OriginalTestRunner`. New construction records require both known versions;
+unknown or partially present versions fail validation.
+
+The configuration intentionally does not claim to describe settings hidden behind
+injected acquisition, workspace-runtime/export, cleanup, Docker-control, or
+trusted-tool services. Their separate evidence, durable preimage persistence,
+trusted source/tool collectors, run-directory layout, atomic lifecycle store, and
+migration remain Q-008 work.
+Phase 1 therefore remains in progress.
+
+**Conditions for revisiting:** A durable run store defines migration and
+finalisation; opaque services expose independently verifiable policy records; or
+dirty verifier trees gain a canonical, secret-safe content identity.
+
 ## ADR template
 
 ```markdown

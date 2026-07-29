@@ -159,6 +159,13 @@ are host-path-free and content-identified, but they are not a decision on the fi
 run-directory layout, cross-process coordination, recovery protocol, migration
 tooling, or index.
 
+ADR-021 adds canonical runner-owned configuration and verification-input preimages
+plus a factory that derives both hashes and rejects raw-run use at the
+`OriginalTestRunner` boundary. The records are not yet written through a durable
+run store, and the configuration deliberately does not attest to policies hidden
+behind injected acquisition, workspace, export, cleanup, or Docker-control
+services. Q-008 therefore remains open.
+
 **Accepted boundary:** ADR-006 fixes local versioned files as canonical and permits
 only a rebuildable SQLite index; this question covers the exact file schemas,
 layout, atomic-write protocol, and whether the optional index is needed.  
@@ -198,21 +205,29 @@ Cloud Run isolation/limit fit, egress/network requirements, and threat-model rev
 if local execution blocks the frozen experiment; managed execution is not required
 for Phase 6.
 
-## Q-010 — Should human-facing reports be Markdown or static HTML first?
+## Q-010 — Which human-facing report renderer comes first?
 
-**Status:** Open  
+**Status:** Resolved by
+[ADR-020](13_DECISION_LOG.md#adr-020--progressive-disclosure-cli-and-static-report-presentation):
+versioned report data is authoritative and Markdown is the first renderer. The
+remaining follow-up is when, if ever, representative evidence justifies static
+HTML.
+
 **Why it matters:** Markdown is simple, diffable, and portable; static HTML can make
 evidence navigation, long logs, calibration graphics, and trace timelines easier.
 Multiple renderers can drift unless they share one report model.  
-**Current default assumption:** Keep versioned machine-readable report data as the
-source, implement Markdown first, and add static HTML as a pure renderer only when
-the CLI/report content is stable and user evidence shows a navigation need. No
-dynamic frontend is planned.  
-**Evidence needed:** Report fixture complexity; ability to link findings to local
-artefacts; rendering of tables/plots/long output; accessibility; offline portability;
+**Decision:** Keep versioned machine-readable report data as the source, implement
+Markdown first, and add static HTML as a pure renderer only when the CLI/report
+content is stable and user evidence shows a navigation need. Static HTML remains
+offline and usable without JavaScript; no bespoke dynamic frontend is planned.
+
+**Evidence needed:** Fixtures for every policy outcome and partial failure;
+summary-to-raw-evidence reachability; Markdown/HTML parity for outcome, stages,
+reason ordering, links, and report identity; scanability without raw logs;
+accessible semantic navigation and non-colour status cues; offline portability;
 pilot feedback and maintenance cost.  
-**Decision deadline:** Markdown renderer before Phase 4 exits; decide on HTML before
-the Phase 6 public demo.
+**Follow-up deadline:** Implement Markdown before Phase 4 exits; decide whether
+static HTML is justified before the Phase 6 public demo.
 
 ## Q-011 — When should a GitHub Action be introduced?
 

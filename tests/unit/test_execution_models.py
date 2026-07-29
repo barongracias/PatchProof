@@ -71,6 +71,7 @@ def _run_data() -> dict[str, object]:
         "schema_version": "1",
         "created_at": STARTED_AT,
         "verification_run_id": "verify-001",
+        "verification_input_identity_version": "verification-input-v1",
         "verification_input_hash": SHA256,
         "task_id": "fixture/example-1",
         "task_manifest_hash": SHA256,
@@ -79,6 +80,7 @@ def _run_data() -> dict[str, object]:
         "patch_hash": OTHER_SHA256,
         "verifier_source_revision": COMMIT,
         "verifier_source_dirty": False,
+        "harness_configuration_identity_version": "original-test-harness-v1",
         "harness_configuration_hash": SHA256,
         "module_schedule": ("baseline", "original-tests"),
         "risk_policy_version": "risk-v1",
@@ -222,6 +224,35 @@ def test_verification_run_records_running_and_completed_lifecycle() -> None:
 
     assert completed.final_report_id == "report-001"
     assert completed.ended_at == ENDED_AT
+
+
+def test_verification_run_loads_legacy_v1_without_identity_versions() -> None:
+    legacy = _run_data()
+    del legacy["verification_input_identity_version"]
+    del legacy["harness_configuration_identity_version"]
+
+    run = VerificationRun.model_validate(legacy)
+
+    assert run.verification_input_identity_version is None
+    assert run.harness_configuration_identity_version is None
+
+
+@pytest.mark.parametrize(
+    "updates",
+    (
+        {"verification_input_identity_version": "unknown-input-v9"},
+        {"harness_configuration_identity_version": "unknown-harness-v9"},
+        {"harness_configuration_identity_version": None},
+    ),
+)
+def test_verification_run_rejects_unknown_or_partial_identity_versions(
+    updates: dict[str, object],
+) -> None:
+    data = _run_data()
+    data.update(updates)
+
+    with pytest.raises(ValidationError):
+        VerificationRun.model_validate(data)
 
 
 @pytest.mark.parametrize(

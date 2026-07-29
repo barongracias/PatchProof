@@ -1,10 +1,11 @@
 """Typed baseline/candidate execution for manifest-declared pytest commands.
 
-This is the smallest Phase 1 orchestration slice. It binds one running
-``VerificationRun`` to exact task and candidate inputs, materializes isolated Git
-control repositories, exports a fresh Git-free execution tree for every command,
-runs deterministic pytest instrumentation through local Docker, and persists raw
-and semantic evidence. It does not make a patch-correctness or risk decision.
+This is the smallest Phase 1 orchestration slice. It binds one factory-created
+running verification to exact task, candidate, and runner-configuration inputs,
+materializes isolated Git control repositories, exports a fresh Git-free execution
+tree for every command, runs deterministic pytest instrumentation through local
+Docker, and persists raw and semantic evidence. It does not make a
+patch-correctness or risk decision.
 """
 
 from __future__ import annotations
@@ -36,11 +37,9 @@ from patchproof.sandbox.models import (
     ExecutionPurpose,
     GitObjectId,
     LogicalPath,
-    NetworkPolicy,
     NonEmptyString,
     PersistedModel,
     RepositoryState,
-    SandboxIdentity,
     SchemaVersion,
     Sha256Digest,
     TestSuiteRole,
@@ -77,21 +76,15 @@ from patchproof.verification.pytest_command import (
     PytestCommandError,
     instrument_pytest_command,
 )
-from patchproof.verification.pytest_junit import (
-    DEFAULT_PYTEST_JUNIT_LIMITS,
-    PytestJUnitLimits,
+from patchproof.verification.run_records import (
+    OriginalTestHarnessConfiguration,
+    VerificationRunConstructionError,
+    VerificationRunCreation,
+    validate_verification_run_creation,
 )
 
 _PRODUCER = "patchproof.original-tests@1"
 _ENVIRONMENT = (("PYTHONHASHSEED", "0"), ("TZ", "UTC"))
-_PYTEST_EVIDENCE_WARNING = (
-    "pytest JUnit is writable and semantically influenced by repository-controlled code; "
-    "it is structured, not independently authenticated evidence"
-)
-_TIMING_SCOPE_WARNING = (
-    "recorded test timestamps measure the full Docker executor lifecycle, not the container "
-    "process interval"
-)
 
 
 class OriginalTestRunFailureKind(StrEnum):
@@ -445,49 +438,26 @@ class OriginalTestRunner:
         materializer: WorkspaceMaterializationService,
         exporter: WorkspaceExportService,
         docker_client: DockerClient,
-        sandbox: SandboxIdentity,
-        tmpfs_bytes: int,
-        uid: int,
-        gid: int,
-        max_patch_bytes: int,
-        junit_limits: PytestJUnitLimits = DEFAULT_PYTEST_JUNIT_LIMITS,
+        configuration: OriginalTestHarnessConfiguration,
         executor: DockerExecutor = execute_in_local_docker,
         clock: Callable[[], datetime] | None = None,
         monotonic_ns: Callable[[], int] | None = None,
         id_factory: IdFactory | None = None,
     ) -> None:
-        if sandbox.limits.network_policy is not NetworkPolicy.NONE:
-            raise ValueError("original-test execution requires network policy 'none'")
-        for label, value in (("uid", uid), ("gid", gid), ("patch byte limit", max_patch_bytes)):
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-                raise ValueError(f"{label} must be a positive integer")
-        if isinstance(tmpfs_bytes, bool) or not isinstance(tmpfs_bytes, int) or tmpfs_bytes <= 0:
-            raise ValueError("tmpfs byte limit must be a positive integer")
-        if tmpfs_bytes > sandbox.limits.memory_bytes:
-            raise ValueError("tmpfs byte limit cannot exceed the memory limit")
-
+        configuration = OriginalTestHarnessConfiguration.model_validate(
+            configuration.model_dump(mode="python", warnings=False)
+        )
         self._store = store
         self._materializer = materializer
         self._exporter = exporter
         self._docker_client = docker_client
-        self._sandbox = sandbox.model_copy(
-            update={
-                "capability_warnings": tuple(
-                    dict.fromkeys(
-                        (
-                            *sandbox.capability_warnings,
-                            _PYTEST_EVIDENCE_WARNING,
-                            _TIMING_SCOPE_WARNING,
-                        )
-                    )
-                )
-            }
-        )
-        self._tmpfs_bytes = tmpfs_bytes
-        self._uid = uid
-        self._gid = gid
-        self._max_patch_bytes = max_patch_bytes
-        self._junit_limits = junit_limits
+        self._configuration = configuration
+        self._sandbox = configuration.sandbox
+        self._tmpfs_bytes = configuration.writable_tmpfs_bytes
+        self._uid = configuration.run_as_uid
+        self._gid = configuration.run_as_gid
+        self._max_patch_bytes = configuration.max_patch_bytes
+        self._junit_limits = configuration.junit.to_limits()
         self._executor = executor
         self._clock = clock or (lambda: datetime.now(UTC))
         self._monotonic_ns = monotonic_ns or time.monotonic_ns
@@ -496,19 +466,20 @@ class OriginalTestRunner:
     def run(
         self,
         *,
-        verification_run: VerificationRun,
+        verification_run: VerificationRunCreation,
         acquisition: RepositoryAcquisitionOutcome,
         task: LoadedTaskManifest,
         candidate: PatchCandidate,
     ) -> PairedOriginalTestEvidence:
         """Execute the supported paired slice and persist all emitted evidence."""
 
-        image = self._validate_bindings(verification_run, task, candidate)
+        verification_run, image = self._validate_bindings(verification_run, task, candidate)
+        run_record = verification_run.verification_run
         instrumented_commands = self._preflight_commands(task)
         repository = self._validate_acquisition(task=task, acquisition=acquisition)
         try:
             acquisition_attempt_record, acquisition_metadata_record = self._persist_acquisition(
-                verification_run_id=verification_run.verification_run_id,
+                verification_run_id=run_record.verification_run_id,
                 acquisition=acquisition,
             )
         except Exception as error:
@@ -534,7 +505,7 @@ class OriginalTestRunner:
         )
         try:
             evidence = self._run_materialized(
-                verification_run=verification_run,
+                verification_run=run_record,
                 task=task,
                 candidate=candidate,
                 pair=pair,
@@ -967,6 +938,11 @@ class OriginalTestRunner:
                 tmpfs_bytes=self._tmpfs_bytes,
                 environment=_ENVIRONMENT,
             )
+            if request.shm_bytes != self._configuration.writable_shm_bytes:
+                raise OriginalTestRunError(
+                    OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED,
+                    "Docker shared-memory allocation does not match the runner configuration",
+                )
             execution_id = self._next_id("execution", issued_ids)
             test_result_id = self._next_id("test-result", issued_ids)
             started_at = self._clock()
@@ -1239,10 +1215,23 @@ class OriginalTestRunner:
 
     def _validate_bindings(
         self,
-        verification_run: VerificationRun,
+        verification: VerificationRunCreation,
         task: LoadedTaskManifest,
         candidate: PatchCandidate,
-    ) -> EnvironmentImage:
+    ) -> tuple[VerificationRunCreation, EnvironmentImage]:
+        try:
+            verification = validate_verification_run_creation(
+                creation=verification,
+                task=task,
+                candidate=candidate,
+                harness_configuration=self._configuration,
+            )
+        except VerificationRunConstructionError as error:
+            raise OriginalTestRunError(
+                OriginalTestRunFailureKind.INPUT_BINDING_MISMATCH,
+                str(error),
+            ) from error
+        verification_run = verification.verification_run
         if verification_run.status is not VerificationRunStatus.RUNNING:
             raise OriginalTestRunError(
                 OriginalTestRunFailureKind.INPUT_BINDING_MISMATCH,
@@ -1287,7 +1276,7 @@ class OriginalTestRunner:
                 OriginalTestRunFailureKind.INPUT_BINDING_MISMATCH,
                 "verification run image digest does not match the task",
             )
-        return EnvironmentImage(reference=image_reference, digest=image_digest)
+        return verification, EnvironmentImage(reference=image_reference, digest=image_digest)
 
     @staticmethod
     def _validate_acquisition(

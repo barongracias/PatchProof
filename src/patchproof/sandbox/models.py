@@ -233,6 +233,7 @@ class VerificationRun(PersistedModel):
     schema_version: SchemaVersion
     created_at: UtcDateTime
     verification_run_id: NonEmptyString
+    verification_input_identity_version: Literal["verification-input-v1"] | None = None
     verification_input_hash: Sha256Digest
     task_id: NonEmptyString
     task_manifest_hash: Sha256Digest
@@ -241,6 +242,7 @@ class VerificationRun(PersistedModel):
     patch_hash: Sha256Digest
     verifier_source_revision: GitObjectId
     verifier_source_dirty: bool
+    harness_configuration_identity_version: Literal["original-test-harness-v1"] | None = None
     harness_configuration_hash: Sha256Digest
     module_schedule: tuple[NonEmptyString, ...]
     risk_policy_version: NonEmptyString
@@ -271,6 +273,14 @@ class VerificationRun(PersistedModel):
         """Require timing and reasons that agree with the lifecycle status."""
 
         terminal = self.status is not VerificationRunStatus.RUNNING
+        identity_versions = (
+            self.verification_input_identity_version,
+            self.harness_configuration_identity_version,
+        )
+        if any(value is None for value in identity_versions) and any(
+            value is not None for value in identity_versions
+        ):
+            raise ValueError("verification identity versions must be recorded together")
         if terminal and (self.ended_at is None or self.execution_duration_ms is None):
             raise ValueError("terminal verification runs require end time and duration")
         if not terminal and (self.ended_at is not None or self.execution_duration_ms is not None):

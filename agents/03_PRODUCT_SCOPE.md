@@ -38,6 +38,33 @@ The intended local workflow is:
 
 The workflow must not silently treat setup failure, invalid generated tests, or missing trajectory data as evidence that the candidate patch is correct or incorrect.
 
+### Progressive-disclosure presentation
+
+The planned CLI and static report must present the workflow as seven human-facing stages:
+**Inputs**, **Prepare**, **Baseline**, **Candidate**, **Verification**,
+**Assessment**, and **Report**. These are a navigation aid over the underlying
+records, not new lifecycle states. Each stage displays one of `waiting`,
+`running`, `complete`, `attention`, `stopped`, or `not_run`; `complete` means the
+stage finished, never that the patch is correct.
+
+Information is revealed in four levels:
+
+1. one short status line per stage;
+2. an outcome summary with policy outcome, evidence coverage, at most three key
+   reasons, counts for additional adverse, missing, or conflicting evidence, the
+   logical report path, and one next action;
+3. concise evidence sections with links to relevant findings; and
+4. appendices or raw artefacts containing commands, logs, hashes, traces, and full
+   provenance.
+
+The presence and count of material adverse, missing, or conflicting evidence are
+always visible in the summary; brevity must not hide them. Detailed logs,
+configuration, hashes, and trace events are opt-in rather than default CLI output.
+Markdown will be the first report surface. Any later static HTML must be an offline,
+renderer-only view of the same canonical report, requires no JavaScript, uses
+semantic navigation, and never relies on colour alone. A bespoke dynamic frontend
+remains deferred.
+
 ## Secondary workflows
 
 ### Controlled agent comparison
@@ -192,6 +219,12 @@ These are acceptance criteria and planned measurements, not achieved results.
 - The technical report discloses task composition, invalid runs, exclusions, uncertainty, costs, and threats to validity.
 - No public claim exceeds what retained experiment artefacts support.
 - A reviewer can determine why a candidate patch received each material finding without reading hidden model reasoning.
+- A reviewer can scan the seven-stage overview and outcome summary before choosing
+  to open evidence details, while every material adverse, missing, or conflicting
+  item remains reachable.
+- Markdown and any later static HTML preserve the same outcome, stage status,
+  reason ordering, evidence links, and report identity, and remain usable offline
+  with accessible non-colour status cues.
 - A small pilot, if conducted, measures reviewer intervention, decision change, review time, false alarms, and finding acceptance rather than relying only on testimonials.
 
 Numerical go/no-go thresholds should be set in the experiment plan before results are inspected. The small initial corpus constrains conclusions about generalisation and learned models.

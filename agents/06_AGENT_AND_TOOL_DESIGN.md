@@ -187,6 +187,13 @@ definitions. Provider observability differences must be included as missingness
 or stratification variables; an agent with a sparse trace must not appear more
 efficient merely because events were unobserved.
 
+Trajectory replay and inspection are summary-first. The default view reports the
+relevant presentation stage, agent-run terminal status, trace coverage, missing
+telemetry, at most three warnings, and a raw-trace reference; it does not print the
+event stream, full payloads, hashes, or configuration. Explicit verbose or
+machine-readable modes expose those details without changing their ordering or
+meaning.
+
 ## Context acquisition
 
 Context construction is query-driven, bounded, and reproducible:

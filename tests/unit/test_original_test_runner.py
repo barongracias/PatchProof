@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -34,8 +35,6 @@ from patchproof.sandbox.models import (
     SandboxIdentity,
     SandboxLimits,
     ToolVersion,
-    VerificationRun,
-    VerificationRunStatus,
 )
 from patchproof.sandbox.models import (
     TestStatus as ResultStatus,
@@ -89,6 +88,14 @@ from patchproof.verification.original_tests import (
     OriginalTestRunError,
     OriginalTestRunFailureKind,
     OriginalTestRunner,
+)
+from patchproof.verification.pytest_junit import DEFAULT_PYTEST_JUNIT_LIMITS
+from patchproof.verification.run_records import (
+    OriginalTestHarnessConfiguration,
+    VerificationRunCreation,
+    VerifierSourceIdentity,
+    create_original_test_harness_configuration,
+    create_running_verification_run,
 )
 
 NOW = datetime(2026, 7, 21, 12, tzinfo=UTC)
@@ -405,27 +412,33 @@ def _pair(
     )
 
 
-def _verification_run(task: LoadedTaskManifest, candidate: PatchCandidate) -> VerificationRun:
-    return VerificationRun(
-        schema_version="1",
-        created_at=NOW,
-        verification_run_id="verification-run-1",
-        verification_input_hash=sha256_digest(b"input"),
-        task_id=task.manifest.task_id,
-        task_manifest_hash=task.manifest_hash,
-        candidate_id=candidate.candidate_id,
-        base_commit=BASE_COMMIT,
-        patch_hash=candidate.patch_hash,
-        verifier_source_revision="3" * 40,
-        verifier_source_dirty=False,
-        harness_configuration_hash=sha256_digest(b"harness"),
-        module_schedule=("original-tests",),
-        risk_policy_version="risk-v1",
-        environment_image_digest=IMAGE_DIGEST,
-        sandbox_policy_version="sandbox-v1",
+def _configuration() -> OriginalTestHarnessConfiguration:
+    return create_original_test_harness_configuration(
+        sandbox=_sandbox(),
+        writable_tmpfs_bytes=8 * 1024 * 1024,
+        run_as_uid=1000,
+        run_as_gid=1000,
+        max_patch_bytes=1024 * 1024,
+        junit_limits=DEFAULT_PYTEST_JUNIT_LIMITS,
+    )
+
+
+def _verification_run(
+    task: LoadedTaskManifest, candidate: PatchCandidate
+) -> VerificationRunCreation:
+    return create_running_verification_run(
+        task=task,
+        candidate=candidate,
+        harness_configuration=_configuration(),
+        verifier_source=VerifierSourceIdentity(
+            schema_version="1",
+            provenance="caller_asserted",
+            revision="3" * 40,
+            dirty=False,
+        ),
         tool_versions=(ToolVersion(name="pytest", version="8"),),
-        started_at=NOW,
-        status=VerificationRunStatus.RUNNING,
+        clock=lambda: NOW,
+        id_factory=lambda _prefix: "verification-run-1",
     )
 
 
@@ -550,11 +563,7 @@ def _runner(
         materializer=materializer,
         exporter=exporter,
         docker_client=FakeDockerClient(),
-        sandbox=_sandbox(),
-        tmpfs_bytes=8 * 1024 * 1024,
-        uid=1000,
-        gid=1000,
-        max_patch_bytes=1024 * 1024,
+        configuration=_configuration(),
         executor=fake_executor,
         clock=lambda: NOW,
         monotonic_ns=lambda: 1_000_000,
@@ -582,6 +591,9 @@ def test_runs_fresh_baseline_then_candidate_and_persists_typed_evidence(
     assert all(
         "--junitxml=/workspace/.patchproof-results/pytest-junit.xml" in request.argv
         for request in executor.requests
+    )
+    assert all(
+        request.shm_bytes == _configuration().writable_shm_bytes for request in executor.requests
     )
     assert [item.execution_result.purpose for item in evidence.test_executions] == [
         ExecutionPurpose.BASELINE_TEST,
@@ -726,15 +738,15 @@ def test_quarantine_failure_is_persisted_with_partial_execution(
     assert materializer.release_calls == 1
 
 
-def test_rejects_verification_binding_before_materialization(tmp_path: Path) -> None:
+def test_rejects_raw_verification_record_before_materialization(tmp_path: Path) -> None:
     runner, task, candidate, materializer, _exporter, _executor, _store = _runner(tmp_path)
-    mismatched = _verification_run(task, candidate).model_copy(
+    raw_record = _verification_run(task, candidate).verification_run.model_copy(
         update={"candidate_id": "different-candidate"}
     )
 
     with pytest.raises(OriginalTestRunError) as captured:
         runner.run(
-            verification_run=mismatched,
+            verification_run=cast(VerificationRunCreation, raw_record),
             acquisition=_acquisition(task, tmp_path),
             task=task,
             candidate=candidate,
