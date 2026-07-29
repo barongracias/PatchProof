@@ -146,6 +146,19 @@ the first release.
 freezes the first task-input canonicalization and hashing algorithm. Exact run-directory finalization,
 retention operations, migrations, concurrency, and the need for a SQLite index remain unresolved.
 
+The current Phase 1 slice references the pre-existing submitted-patch artefact and
+writes canonical execution/test/batch records plus diff, bounded stdout/stderr
+prefixes, JUnit when reserved capture succeeds, and workspace-export evidence
+through the local content-addressed store. Export metadata embeds the complete
+logical export policy and validates its hash/version. The materialisation record
+does not yet embed a materializer/apply-policy version or hash, the complete
+workspace-runtime policy, or its trusted Git executable digest, so that policy
+provenance remains incomplete. The slice also writes an incremental attempt index
+and returns the latest durable reference on typed mid-batch failure. Those records
+are host-path-free and content-identified, but they are not a decision on the final
+run-directory layout, cross-process coordination, recovery protocol, migration
+tooling, or index.
+
 **Accepted boundary:** ADR-006 fixes local versioned files as canonical and permits
 only a rebuildable SQLite index; this question covers the exact file schemas,
 layout, atomic-write protocol, and whether the optional index is needed.  
@@ -296,12 +309,50 @@ real cost.
 periods in the security document as a proposal, not an implemented promise. Keep
 local artefacts owner-only, publish nothing without an allowlist review, and make
 manual deletion include blobs, caches, and indexes until an accepted automated
-policy exists.  
+policy exists. The Phase 1 original-test slice now retains exact bounded stdout and
+stderr prefixes with total-byte and truncation metadata, exact JUnit bytes only when
+the reserved bounded capture succeeds, and exact canonical-diff and export-manifest
+bytes. No automatic retention or verified deletion operation has been implemented.
+
 **Evidence needed:** Expected artefact volume; repository and provider terms;
 privacy/consent requirements; secret and personal-data scans; reproduction needs;
 backup/index behavior; deletion verification; and pilot-user expectations.  
 **Decision deadline:** Before collecting non-fixture agent trajectories in Phase 2;
 review again before any external pilot or public reproducibility bundle.
+
+## Q-017 — Which pinned local image and daemon evidence close the Phase 1 Docker gate?
+
+**Status:** Open
+
+**Why it matters:** The Docker runner verifies a detailed effective configuration,
+but fake-client tests cannot show that a real daemon and fixture image accept those
+settings or enforce the expected runtime behavior. Image configuration, daemon
+version, operating system, and supported resource features can all change the
+result. Pulling an arbitrary image merely to make the test run would weaken supply-
+chain provenance and the no-network execution policy.
+
+**Current default assumption:** Select one small, redistributable Python/pytest
+fixture image with a reviewed build provenance, immutable named `sha256` digest, no
+unexpected configured environment or volumes, and all test dependencies already
+present. Load it through an explicit trusted operator step rather than from the test
+suite. Run the opt-in adversarial and clean-state repeatability tests through direct
+non-symlinked Docker executable/socket paths, retain image/daemon identities and raw
+outcomes, and keep any unsupported mandatory control as a capability failure rather
+than a warning. No image pull is automatic.
+
+**Current evidence:** The Docker lifecycle and configuration checks have adversarial
+fake-client coverage. Two live-daemon tests exist for restriction/cleanup behavior
+and timeout cleanup, but both currently skip because no approved pinned image is
+locally available. No live-Docker success is claimed.
+
+**Evidence needed:** Reviewed image recipe, license and digest; local image-inspect
+record; Docker client/daemon and platform identity; successful non-root, root-read-
+only, network-denied, environment-isolated, writable-workspace/tmpfs, resource, log,
+timeout, and exact orphan-cleanup observations; repeated clean-state execution; and
+classified evidence for any unsupported daemon feature.
+
+**Decision deadline:** Before Phase 1 exits or any repository execution is presented
+as a measured end-to-end capability.
 
 ## Resolution template
 

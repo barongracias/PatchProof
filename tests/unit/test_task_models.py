@@ -145,6 +145,10 @@ def test_unknown_fields_are_rejected_at_nested_boundaries() -> None:
         "ssh://git@github.com/example/project.git",
         "git@github.com:example/project.git",
         "https://user:secret@github.com/example/project.git",
+        "https://github.com/example/project name.git",
+        "https://github.com/example/project\u00a0name.git",
+        "https://github.com/example/project.git\x00suffix",
+        "https://github.com/example/project.git\x01suffix",
         "https://github.com/example/project.git?token=secret",
         "https://github.com/example/project.git#main",
         "https://github.com/",
@@ -176,6 +180,9 @@ def test_base_commit_must_be_a_full_lowercase_object_id(base_commit: str) -> Non
         f"python:3.12@sha256:{'A' * 64}",
         f"docker://python:3.12@{DIGEST}",
         f"python:3.12@extra@{DIGEST}",
+        f"--runtime-option@{DIGEST}",
+        f"Registry.example/project@{DIGEST}",
+        f"registry.example:99999/project@{DIGEST}",
     ],
 )
 def test_environment_image_requires_one_sha256_digest(environment_image: str) -> None:
@@ -201,6 +208,48 @@ def test_test_command_requires_an_argument_vector() -> None:
 
     with pytest.raises(ValidationError, match="NUL"):
         TestCommand(argv=("pytest", "bad\x00argument"), working_directory=".")
+
+    with pytest.raises(ValidationError, match="control characters"):
+        TestCommand(argv=("pytest", "bad\nargument"), working_directory=".")
+
+
+@pytest.mark.parametrize(
+    "argument",
+    [
+        "--token=do-not-persist",
+        "--api-key",
+        "PASSWORD=do-not-persist",
+        "Authorization: Bearer do-not-persist",
+        "https://user:password@example.invalid/path",
+        "--index-url=https://user:password@example.invalid/simple",
+        "REPO_URL=https://user:password@example.invalid/project.git",
+        "https://example.invalid/download?access_token=do-not-persist",
+        "--header=Authorization: Bearer do-not-persist",
+        "-HAuthorization: Bearer do-not-persist",
+        "--header=X-Api-Key: do-not-persist",
+        "--config=API_TOKEN=do-not-persist",
+        "--config=--token=do-not-persist",
+    ],
+)
+def test_test_commands_reject_recognizable_inline_secrets(argument: str) -> None:
+    with pytest.raises(ValidationError, match="must not embed credentials"):
+        TestCommand(argv=("pytest", argument), working_directory=".")
+
+
+@pytest.mark.parametrize(
+    "argument",
+    [
+        "--index-url=https://pypi.org/simple",
+        "--header=Accept: application/json",
+        "--config=TIMEOUT=10",
+        "https://example.invalid/users/@me",
+        "tests/test_authorization.py",
+    ],
+)
+def test_test_commands_allow_non_secret_option_values(argument: str) -> None:
+    command = TestCommand(argv=("pytest", argument), working_directory=".")
+
+    assert command.argv == ("pytest", argument)
 
 
 def test_manifest_requires_at_least_one_original_test_command() -> None:

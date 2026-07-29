@@ -8,9 +8,14 @@ from enum import StrEnum
 from pathlib import PurePosixPath
 from typing import Annotated, Literal, Self
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from patchproof.artifacts.models import ArtifactReference
+from patchproof.sandbox.image_reference import (
+    ImageReferenceError,
+    validate_digest_pinned_image_reference,
+)
+from patchproof.serialization import canonical_model_digest
 
 _WINDOWS_DRIVE_PATTERN = re.compile(r"^[A-Za-z]:")
 
@@ -106,6 +111,14 @@ class ExecutionTerminalState(StrEnum):
     NOT_STARTED = "not_started"
 
 
+class ExecutionStartState(StrEnum):
+    """Whether the sandbox proved that the requested command began execution."""
+
+    NOT_STARTED = "not_started"
+    CONFIRMED_STARTED = "confirmed_started"
+    UNKNOWN = "unknown"
+
+
 class NetworkPolicy(StrEnum):
     """Runtime network policies supported by the MVP."""
 
@@ -130,6 +143,24 @@ class ResultOrigin(StrEnum):
 
     OBSERVED = "observed"
     IMPORTED = "imported"
+
+
+class ExecutionCleanupReason(StrEnum):
+    """Container cleanup outcome retained independently of command termination."""
+
+    NOT_REQUIRED = "not_required"
+    CONFIRMED_ABSENT = "confirmed_absent"
+    OWNERSHIP_UNVERIFIED = "ownership_unverified"
+    REMOVE_FAILED = "remove_failed"
+    ABSENCE_CHECK_FAILED = "absence_check_failed"
+    STILL_PRESENT = "still_present"
+    CLIENT_EXCEPTION = "client_exception"
+
+
+class ExecutionTimingScope(StrEnum):
+    """Which interval the persisted execution timestamps actually measure."""
+
+    EXECUTOR_LIFECYCLE = "executor_lifecycle"
 
 
 class TestSuiteRole(StrEnum):
@@ -311,7 +342,12 @@ type ExecutionOwner = Annotated[
 
 
 class RepositoryState(PersistedModel):
-    """Immutable and dirty-state identities for the logical execution workspace."""
+    """Pre-execution tracked-export identity for the logical workspace.
+
+    Phase 1 does not measure a post-execution dirty tree. ``dirty_state_digest``
+    is retained for schema compatibility but is explicitly scoped to, and must
+    equal, the clean tracked-content export digest.
+    """
 
     task_id: NonEmptyString
     task_manifest_hash: Sha256Digest
@@ -319,6 +355,15 @@ class RepositoryState(PersistedModel):
     workspace_digest: Sha256Digest
     patch_hash: Sha256Digest | None = None
     dirty_state_digest: Sha256Digest
+    state_scope: Literal["pre_execution_tracked_export"] = "pre_execution_tracked_export"
+
+    @model_validator(mode="after")
+    def validate_pre_execution_scope(self) -> Self:
+        if self.dirty_state_digest != self.workspace_digest:
+            raise ValueError(
+                "pre-execution tracked-export dirty-state digest must equal workspace digest"
+            )
+        return self
 
 
 class EnvironmentImage(PersistedModel):
@@ -334,13 +379,22 @@ class EnvironmentImage(PersistedModel):
         image_name, separator, _digest = self.reference.rpartition("@")
         if "://" in self.reference or not separator or not image_name or "@" in image_name:
             raise ValueError("environment image must be one OCI reference with one digest")
+        try:
+            validate_digest_pinned_image_reference(self.reference)
+        except ImageReferenceError as error:
+            raise ValueError(str(error)) from error
         if not self.reference.endswith(f"@{self.digest}"):
             raise ValueError("environment image reference must end with its immutable digest")
         return self
 
 
 class SandboxLimits(PersistedModel):
-    """Declared hard limits for one isolated command."""
+    """Declared limits for one isolated command.
+
+    ``writable_storage_bytes`` scopes only the complete bind-mounted workspace
+    tree, including its initial export. Writable ``/tmp`` and ``/dev/shm``
+    allocations are recorded separately and remain subject to ``memory_bytes``.
+    """
 
     cpu_millicores: PositiveInteger
     memory_bytes: PositiveInteger
@@ -348,6 +402,7 @@ class SandboxLimits(PersistedModel):
     process_limit: PositiveInteger
     open_file_limit: PositiveInteger
     writable_storage_bytes: PositiveInteger
+    writable_storage_scope: Literal["workspace_tree"] = "workspace_tree"
     stdout_max_bytes: PositiveInteger
     stderr_max_bytes: PositiveInteger
     timeout_ms: PositiveInteger
@@ -379,23 +434,58 @@ class ExecutionResult(PersistedModel):
     repository_state: RepositoryState
     environment_image: EnvironmentImage
     sandbox: SandboxIdentity
+    run_as_uid: PositiveInteger | None = None
+    run_as_gid: PositiveInteger | None = None
+    writable_tmpfs_bytes: PositiveInteger | None = None
+    writable_shm_bytes: PositiveInteger | None = None
+    resolved_environment_image_id: Sha256Digest | None = None
+    executor_instance_id: NonEmptyString | None = None
     terminal_state: ExecutionTerminalState
+    command_start_state: ExecutionStartState
+    timing_scope: ExecutionTimingScope
     started_at: UtcDateTime | None = None
     ended_at: UtcDateTime | None = None
     execution_duration_ms: NonNegativeMilliseconds | None = None
     exit_code: NonNegativeInteger | None = None
     signal: PositiveInteger | None = None
-    termination_reason: NonEmptyString | None = None
+    termination_reason: NonEmptyString | None = Field(default=None, max_length=500)
     resource_limit: ResourceLimit | None = None
     stdout: ArtifactReference
     stderr: ArtifactReference
     stdout_truncated: bool
     stderr_truncated: bool
+    stdout_total_bytes: NonNegativeInteger
+    stderr_total_bytes: NonNegativeInteger
+    produced_artifacts: tuple[ArtifactReference, ...] = ()
+    cleanup_reason: ExecutionCleanupReason = ExecutionCleanupReason.NOT_REQUIRED
+    cleanup_attempted: bool = False
+    cleanup_confirmed_absent: bool | None = None
+    cleanup_detail: str | None = Field(default=None, max_length=500)
     executor_name: NonEmptyString
     executor_version: NonEmptyString
     result_origin: ResultOrigin
     retry_parent_id: NonEmptyString | None = None
     parsing_warnings: tuple[NonEmptyString, ...] = ()
+
+    @field_validator("cleanup_detail")
+    @classmethod
+    def validate_cleanup_detail(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value or value != value.strip():
+            raise ValueError("cleanup detail must be non-empty and trimmed")
+        if any(ord(character) < 32 or ord(character) == 127 for character in value):
+            raise ValueError("cleanup detail must not contain control characters")
+        return value
+
+    @field_validator("termination_reason")
+    @classmethod
+    def validate_termination_reason(cls, value: str | None) -> str | None:
+        if value is not None and any(
+            ord(character) < 32 or ord(character) == 127 for character in value
+        ):
+            raise ValueError("termination reason must not contain control characters")
+        return value
 
     @model_validator(mode="after")
     def validate_execution_semantics(self) -> Self:
@@ -407,12 +497,62 @@ class ExecutionResult(PersistedModel):
             raise ValueError("command arguments must not contain NUL bytes")
         if len(self.environment_keys) != len(set(self.environment_keys)):
             raise ValueError("environment keys must not contain duplicates")
+        runtime_identity = (
+            self.run_as_uid,
+            self.run_as_gid,
+            self.writable_tmpfs_bytes,
+            self.writable_shm_bytes,
+        )
+        if any(value is None for value in runtime_identity) and any(
+            value is not None for value in runtime_identity
+        ):
+            raise ValueError(
+                "runtime UID, GID, tmpfs size, and shared-memory size must be recorded together"
+            )
+        if self.writable_tmpfs_bytes is not None and self.writable_shm_bytes is not None:
+            if self.writable_tmpfs_bytes > self.sandbox.limits.memory_bytes:
+                raise ValueError("writable tmpfs bytes exceed the sandbox memory limit")
+            if self.writable_shm_bytes > self.sandbox.limits.memory_bytes:
+                raise ValueError("writable shared-memory bytes exceed the sandbox memory limit")
+        stream_evidence = (
+            (
+                self.stdout,
+                self.stdout_total_bytes,
+                self.stdout_truncated,
+                self.sandbox.limits.stdout_max_bytes,
+                "stdout",
+            ),
+            (
+                self.stderr,
+                self.stderr_total_bytes,
+                self.stderr_truncated,
+                self.sandbox.limits.stderr_max_bytes,
+                "stderr",
+            ),
+        )
+        for reference, total_bytes, truncated, retained_limit, label in stream_evidence:
+            if reference.byte_count > retained_limit:
+                raise ValueError(f"retained {label} exceeds the sandbox capture limit")
+            if total_bytes < reference.byte_count:
+                raise ValueError(f"{label} total bytes cannot be smaller than retained bytes")
+            if truncated != (total_bytes > reference.byte_count):
+                raise ValueError(f"{label} truncation must agree with retained and total bytes")
+        if self.cleanup_reason is ExecutionCleanupReason.NOT_REQUIRED:
+            if self.cleanup_attempted or self.cleanup_confirmed_absent is not None:
+                raise ValueError("cleanup marked not required cannot report an attempted failure")
+        elif self.cleanup_reason is ExecutionCleanupReason.CONFIRMED_ABSENT:
+            if not self.cleanup_attempted or self.cleanup_confirmed_absent is not True:
+                raise ValueError("confirmed cleanup requires an attempted, confirmed-absent result")
+        elif not self.cleanup_attempted or self.cleanup_confirmed_absent is True:
+            raise ValueError("unverified cleanup must report an attempted, unconfirmed result")
         if self.purpose is ExecutionPurpose.BASELINE_TEST and self.repository_state.patch_hash:
             raise ValueError("baseline test execution must use an unpatched repository state")
         if self.purpose is ExecutionPurpose.CANDIDATE_TEST and not self.repository_state.patch_hash:
             raise ValueError("candidate test execution requires a candidate patch hash")
 
         if self.terminal_state is ExecutionTerminalState.NOT_STARTED:
+            if self.command_start_state is not ExecutionStartState.NOT_STARTED:
+                raise ValueError("not-started executions require not-started command evidence")
             process_fields = (
                 self.started_at,
                 self.ended_at,
@@ -427,6 +567,15 @@ class ExecutionResult(PersistedModel):
                 raise ValueError("not-started executions require a reason")
             return self
 
+        if self.command_start_state is ExecutionStartState.NOT_STARTED:
+            raise ValueError("started execution states cannot carry not-started command evidence")
+        if self.command_start_state is ExecutionStartState.UNKNOWN and self.terminal_state not in {
+            ExecutionTerminalState.SANDBOX_ERROR,
+            ExecutionTerminalState.CANCELLED,
+        }:
+            raise ValueError(
+                "unknown command start is valid only for sandbox error or cancellation"
+            )
         if self.started_at is None or self.ended_at is None:
             raise ValueError("started executions require start and end timestamps")
         if self.execution_duration_ms is None:
@@ -503,6 +652,22 @@ class TestCounts(PersistedModel):
         return self
 
 
+class ParserConfiguration(PersistedModel):
+    """Canonical non-secret parser settings that affect semantic interpretation."""
+
+    schema_version: SchemaVersion
+    values: tuple[tuple[str, PositiveInteger], ...]
+
+    @model_validator(mode="after")
+    def validate_values(self) -> Self:
+        names = tuple(name for name, _value in self.values)
+        if names != tuple(sorted(names)) or len(names) != len(set(names)):
+            raise ValueError("parser configuration names must be sorted and unique")
+        if any(re.fullmatch(r"[a-z][a-z0-9_]*", name) is None for name in names):
+            raise ValueError("parser configuration names must be stable identifiers")
+        return self
+
+
 class TestResult(PersistedModel):
     """Test-semantic interpretation linked to immutable raw execution evidence."""
 
@@ -517,19 +682,24 @@ class TestResult(PersistedModel):
     workspace: TestWorkspace
     suite_role: TestSuiteRole
     test_command: tuple[str, ...]
+    logical_cwd: LogicalPath
     framework: TestFramework
     parser_name: NonEmptyString
     parser_version: NonEmptyString
+    parser_configuration: ParserConfiguration
+    parser_configuration_hash: Sha256Digest
     parse_completeness: ParseCompleteness
     counts: TestCounts
     status: TestStatus
     execution_terminal_state: ExecutionTerminalState
+    timing_scope: ExecutionTimingScope
     exit_code: NonNegativeInteger | None = None
     started_at: UtcDateTime | None = None
     ended_at: UtcDateTime | None = None
     execution_duration_ms: NonNegativeMilliseconds | None = None
     raw_stdout: ArtifactReference
     raw_stderr: ArtifactReference
+    junit_xml: ArtifactReference | None = None
     result_origin: ResultOrigin
     environment_failure: EnvironmentFailureCategory | None = None
     restricted_hidden_result: ArtifactReference | None = None
@@ -543,6 +713,8 @@ class TestResult(PersistedModel):
             raise ValueError("test command must contain a non-empty executable argument")
         if any("\0" in argument for argument in self.test_command):
             raise ValueError("test command arguments must not contain NUL bytes")
+        if canonical_model_digest(self.parser_configuration) != self.parser_configuration_hash:
+            raise ValueError("parser configuration hash does not match its exact values")
 
         if self.parse_completeness is ParseCompleteness.NOT_PARSED and any(
             count != 0
@@ -556,6 +728,8 @@ class TestResult(PersistedModel):
             )
         ):
             raise ValueError("unparsed test results must not claim parsed counts")
+        if self.parse_completeness is not ParseCompleteness.NOT_PARSED and self.junit_xml is None:
+            raise ValueError("parsed pytest results require retained JUnit XML evidence")
 
         if self.execution_terminal_state is ExecutionTerminalState.NOT_STARTED:
             if self.status is not TestStatus.NOT_RUN:
@@ -639,8 +813,15 @@ class TestResult(PersistedModel):
         if self.status is TestStatus.PASSED:
             if self.exit_code != 0 or self.parse_completeness is not ParseCompleteness.COMPLETE:
                 raise ValueError("passing tests require exit code zero and complete parsing")
-            if self.counts.failed or self.counts.errored:
-                raise ValueError("passing tests cannot contain failed or errored counts")
+            if (
+                self.counts.collected == 0
+                or self.counts.passed == 0
+                or self.counts.failed
+                or self.counts.errored
+            ):
+                raise ValueError(
+                    "passing tests require at least one passed test and no failed or errored tests"
+                )
         elif self.status is TestStatus.FAILED and self.counts.failed == 0:
             raise ValueError("failed test status requires at least one failed test")
         elif self.status is TestStatus.ERROR:

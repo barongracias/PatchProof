@@ -343,6 +343,199 @@ complete run-directory layout or whether a rebuildable SQLite index is useful.
 canonicalization defect requires a replacement algorithm. Existing identifiers remain immutable and
 the replacement receives a new version rather than silently changing version 1.
 
+## ADR-016 — Separate Git control state from fresh tracked-content execution exports
+
+**Decision:** Materialise the pinned base and candidate as distinct standalone,
+run-local Git control repositories. Keep their primary object databases and index
+state local to the run, use the acquired bare object store only as an alternate under
+the trusted Git command policy, and apply the exact submitted patch through the
+fixed non-repairing staged-apply policy. Never mount those control repositories into
+an execution container. Instead, create a fresh owner-only execution export for
+each declared test command by copying only validated stage-zero tracked regular
+files and safe relative symlinks, then persist a canonical host-path-free content
+manifest and export metadata.
+
+**Status:** Accepted
+
+**Date:** 2026-07-21
+
+**Context:** Git control workspaces necessarily contain `.git` metadata, alternate
+object-store paths, and mutable index/object state. Mounting them for repository
+execution would expose trusted control data and could let one command contaminate
+later evidence. Shared Git worktrees could also let candidate object/index writes
+alter the retained acquisition cache or blur the exact base/candidate boundary.
+Execution still needs safe executable-bit and symlink semantics without copying
+untracked files, devices, FIFOs, sockets, gitlinks, or path aliases.
+
+**Rationale:** Independent control repositories make base/candidate identity and
+patch-failure versus Git-infrastructure failure inspectable. Descriptor-relative,
+no-follow export validates ownership, device, inode, type, mode, path, size, count,
+depth, and source stability while keeping `.git` and untracked content outside the
+runtime tree. A fresh export for every command gives each observation the same
+content identity and prevents one declared command's filesystem writes from
+becoming another command's undeclared input.
+
+**Consequences:** Manifest commands are independent observations; they cannot rely
+on setup or generated state left by an earlier command. Base commands run before
+candidate commands, but neither side shares an execution export between commands.
+Patch rejection remains distinct from acquisition, Git-runtime, exporter, and
+cleanup failures. A nonzero patch check becomes rejection only after the candidate
+control workspace is revalidated as the exact clean base; otherwise it is
+infrastructure failure. The exporter preserves `100755` execution and validated
+relative symlinks but rejects special, untracked, unsafe, or changing entries,
+enforces software limits, and persists its complete logical policy with a validated
+hash/version. Runtime handles and host paths never enter persisted evidence.
+The acquired store remains writable by the same host user, and descriptor/inode
+checks do not protect against every malicious same-UID host process; stronger host
+isolation or read-only mounting remains future work. Production manifests remain
+HTTPS-only, while local repository handles exist only behind the test fixture
+boundary established by ADR-014.
+
+**Conditions for revisiting:** Representative tasks demonstrate a valid need for
+stateful command sequences, the acquired-store boundary needs stronger host
+immutability, or another export mechanism can preserve exact tracked-content
+identity, control-metadata separation, cleanup ownership, and equivalent
+adversarial evidence.
+
+## ADR-017 — Explicit verified local-Docker control plane with no implicit pull
+
+**Decision:** Invoke Docker only through an explicitly configured absolute trusted
+client path whose exact content identity is revalidated around each invocation,
+real owner-only control directory, direct local Unix socket, exact minimal
+environment, and an explicit empty owner-only Docker configuration.
+Accept only named images pinned by a `sha256` digest that already exist locally;
+never pull automatically. Create a uniquely labelled container, inspect and verify
+its effective Docker configuration before starting it, retain typed
+lifecycle/resource evidence, and remove only the exactly owned container with a
+daemon-backed absence check.
+
+**Status:** Accepted
+
+**Date:** 2026-07-21
+
+**Context:** Inheriting the user's Docker context, configuration, credentials,
+helpers, proxies, or remote endpoint would silently expand authority. CLI flags
+alone are not sufficient evidence that the daemon accepted non-root execution,
+network denial, a read-only root, capability and privilege restrictions, resource
+controls, limited mounts, deterministic environment, and cleanup identity. Pulling
+an image would also introduce network and mutable registry behavior into execution.
+
+**Rationale:** The narrow local CLI boundary is replaceable and testable while
+preventing ambient Docker state from becoming an input. Post-create inspection
+turns the effective host/container configuration into a fail-closed gate before
+repository code starts. Labels, container identity checks, structured state, and
+exact cleanup preserve the primary execution outcome separately from whether
+cleanup was confirmed.
+
+**Consequences:** Doctor and execution require direct, non-symlinked paths to the
+Docker executable and Unix socket plus a real `0700` runtime directory. Images with
+mutable tags, missing digests, implicit registry ambiguity, unexpected configured
+environment or volumes, or unavailable local content are rejected. Runtime network
+is `none`; root is read-only; the workspace is the only bind mount; temporary writes
+use bounded `/tmp` and `/dev/shm` allocations; the process runs as an explicit
+non-root UID/GID with dropped capabilities and `no-new-privileges`; and the
+requested CPU, memory, swap, PID, nofile, log, and other host settings are verified
+before start. The writable-storage field scopes the host-polled workspace tree,
+while both memory-backed writable allocations are separately recorded and charged
+to the memory ceiling.
+
+The output and writable-workspace limits are polling-based and may overshoot, Docker
+is not a complete hostile-code boundary, daemon resource features are not separately
+preflighted, and no independent reaper handles a control-plane crash. Fake-client
+adversarial tests do not establish daemon behavior. Live tests are opt-in, never
+pull, and have not yet run because an approved digest-pinned fixture image is not
+locally available; the Phase 1 live-Docker exit gate remains open.
+
+An execution tree is removed only after no container was needed or exact owned-
+container absence was confirmed. Executor exceptions and unverified cleanup rename
+the tree into an unpredictable owner-only quarantine and retain cleanup ownership,
+without unlinking inodes a surviving bind mount may still reference.
+
+**Conditions for revisiting:** A different backend preserves explicit authority,
+verified effective configuration, immutable image identity, typed lifecycle and
+cleanup evidence, and the threat model; or measured local-Docker limitations justify
+a stronger isolation boundary and its operational cost.
+
+## ADR-018 — Structured pytest JUnit evidence, not terminal-output inference
+
+**Decision:** For the Phase 1 original-test slice, support only direct `pytest` or
+`python -m pytest` argument vectors that PatchProof can deterministically instrument
+with one reserved JUnit XML destination. Derive test counts and pytest semantic
+status only from bounded, strictly validated JUnit XML together with the typed
+execution lifecycle; never infer passing tests from terminal prose. Retain the exact
+captured stdout/stderr prefixes with total-byte and truncation metadata, and retain
+exact JUnit bytes when the reserved bounded capture succeeds. Record the declared
+and instrumented commands separately.
+
+**Status:** Accepted
+
+**Date:** 2026-07-21
+
+**Context:** Pytest terminal output is configurable, ambiguous, truncatable, and
+unsuitable as a persisted semantic interface. Shell wrappers and caller-selected
+JUnit paths would weaken command identity and artefact capture. XML itself is
+untrusted repository output and needs byte, element, testcase, suite, and depth
+bounds plus structural and count-consistency checks before it can inform records.
+
+**Rationale:** A fixed argument-level instrumentation and inode-bound reserved
+output file make capture deterministic without a shell. A small strict parser can
+reject DTDs, entities, namespaces, unsupported shapes, malformed UTF-8, and
+inconsistent aggregate/case counts rather than manufacturing a result. Keeping raw
+bytes permits parser audits and future migrations while preserving the observed
+record.
+
+**Consequences:** Unsupported wrappers or non-pytest commands do not become test
+failures; a typed preflight rejects them before materialisation. Missing, invalid, oversized, or
+replaced JUnit remains explicit unparsed evidence even when terminal text sounds
+successful. Pytest JUnit reports what repository-controlled pytest execution
+reported: tests, `conftest.py`, plugins, and hooks can influence it, and same-UID
+repository code can write the reserved inode. Inode continuity is not writer
+authentication. JUnit is not an independent correctness oracle and cannot by
+itself justify patch acceptance; an all-skipped report is inconclusive. The
+parser configuration participates in result identity, and the initial parser
+stores deselected as zero with an explicit warning that JUnit does not report it,
+rather than treating zero as an observed deselection count.
+
+**Conditions for revisiting:** A second test framework or command wrapper provides
+an equally bounded, deterministic, machine-readable contract; pytest changes its
+schema materially; or evaluation evidence shows the accepted subset is too narrow.
+Any replacement must retain raw evidence and cannot fall back to vague terminal
+output inference.
+
+## ADR-019 — Content-bound direct trusted-tool executables
+
+**Decision:** Git and Docker control-plane clients require absolute direct regular
+executables owned by root or the effective user, reject group/world-writable and
+set-ID files, hash their exact bytes, and revalidate inode, metadata, and content
+before and after every invocation. Acquisition evidence persists the Git content
+digest without its host path. Workspace materialisation does not claim equivalent
+persisted executable or full runtime-policy provenance until Q-008 is resolved.
+
+**Status:** Accepted
+
+**Date:** 2026-07-28
+
+**Context:** An absolute path and inode alone do not bind the executable bytes: an
+effective-user-owned trusted tool can be modified in place without changing its
+inode. Persisting host paths would also leak machine-local configuration without
+providing portable content provenance.
+
+**Rationale:** Descriptor-based validation and a content digest make accidental or
+concurrent tool mutation fail closed while keeping persisted acquisition evidence
+host-independent. The same narrow primitive can protect both Git and Docker
+without inheriting `PATH`, shell lookup, aliases, or task-controlled configuration.
+
+**Consequences:** Symlinked executable paths, permissive files, set-ID files, and
+content changes are rejected. Rehashing adds bounded local I/O. Validation around a
+command detects mutation but cannot make the path lookup and kernel `exec` atomic
+against a malicious same-UID host process; stronger host isolation remains future
+work. Materialisation policy/version and executable provenance remain explicitly
+open in Q-008.
+
+**Conditions for revisiting:** The executor moves to a stronger descriptor-based or
+immutable deployment boundary, or a versioned materialisation policy record closes
+the current provenance gap without exposing host paths.
+
 ## ADR template
 
 ```markdown

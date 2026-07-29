@@ -1,11 +1,12 @@
 # Data model and conceptual schemas
 
-Status: authoritative MVP contracts. A strict Phase 1 subset of `TaskManifest`,
-`RepositorySpec`, `PatchCandidate`, `VerificationRun`, `ExecutionResult`, and
-`TestResult` is implemented in `patchproof.tasks.models` and
-`patchproof.sandbox.models`. The conceptual contracts remain broader than that
-first implementation and still guide additive schema work; they do not prescribe
-a database schema or large class hierarchy.
+Status: authoritative MVP contracts. Strict Phase 1 records now cover
+`TaskManifest`, `RepositorySpec`, `PatchCandidate`, `VerificationRun`, Git
+acquisition attempts and success metadata, base/candidate workspace identity,
+tracked-content export metadata and manifests, `ExecutionResult`, `TestResult`,
+and the paired original-test batch index. The conceptual contracts remain broader
+than the implemented execution slice and still guide additive schema work; they
+do not prescribe a database schema or large class hierarchy.
 
 Task manifest schema version `"1"` and canonicalization version
 `"canonical-json-v1"` are the first persisted input contracts. See ADR-015 in
@@ -108,6 +109,11 @@ property silently added to a task.
 canonical JSON. Schema changes use a versioned migration that preserves the
 original bytes. Meaning-changing corrections create a new task revision.
 
+Command vectors are persisted verbatim and must be curated as non-secret input.
+The schema rejects control characters, credential-bearing URLs, and recognizable
+token/password/authorization/credential options or assignments, but lexical
+screening cannot identify every opaque secret and does not replace review.
+
 ## `RepositorySpec`
 
 **Purpose.** Specifies how to acquire an exact repository state and select an
@@ -155,6 +161,48 @@ canonicalised to JSON. Changes to original test commands occur only in a new tas
 revision. Changes to install metadata or environment identity also change the
 containing manifest hash because they can change outcomes.
 
+The implemented image field uses a deliberately narrow, bounded ASCII grammar
+for a named OCI-style reference ending in exactly one lowercase
+`@sha256:<64 hex>` digest. URL syntax, option-like/absolute values, uppercase
+repository names, IPv6 registry literals, invalid ports, and floating-only tags
+are rejected consistently by manifest, persisted-record, and Docker request
+validation.
+
+## Repository acquisition evidence
+
+**Purpose.** Records the terminal outcome of trusted-control-plane acquisition
+without serialising a local object-store path, Git command output, proxy state, or
+credentials.
+
+The implemented `RepositoryAcquisitionAttempt` includes UTC start/end timestamps,
+monotonic duration, repository-spec and policy hashes, host-path-free effective
+policy including the trusted Git executable's content digest, Git version when
+observed, terminal state and stage, stable failure kind, process terminal reason,
+cleanup disposition, and ordered command-stage evidence. The direct executable is
+owner/root-controlled and its inode, metadata, and bytes are revalidated around
+each invocation; its host path is not persisted. Each command-stage record carries
+whether the process started, return code, resource-aware terminal reason, duration,
+monitored directory bytes, and bounded stdout/stderr byte counts, truncation state,
+and digest. Raw Git output is not embedded in this metadata or currently retained
+as a content-addressed artefact; only its bounded digest and size evidence
+survives. Retaining those raw streams without leaking host paths or credentials
+remains an orchestration/provenance gap.
+
+On success, `RepositoryAcquisitionMetadata` records requested and resolved URL and
+commit, object format, Git and policy versions, object and byte counts, and the
+fixed no-redirect/no-tags/no-submodules decisions. A runtime-only
+`RepositoryHandle` carries the absolute object-store path and must never cross a
+persistence boundary. On failure, cleanup disposition distinguishes not-created,
+removed, quarantined, identity-mismatch, and cleanup-failed states. A retained or
+quarantined path is not exposed as a usable repository.
+
+Production manifests can reach only curated HTTPS acquisition. Tests can inject
+a PatchProof-owned local `RepositoryHandle` to exercise real Git; that runtime
+fixture has no manifest representation and is not evidence of production local-
+path support. Current production HTTPS behaviour is exercised through a fake
+command runner, while the local fixture provides the actual-Git integration
+coverage.
+
 ## `PatchCandidate`
 
 **Purpose.** Represents exact candidate patch bytes and their relationship to a
@@ -190,6 +238,40 @@ Never silently repair a malformed or conflicting patch.
 **Serialisation and versioning.** Metadata is JSON; diff bytes are a separate
 artefact. A newly normalised or repaired diff is a new candidate, not an in-place
 update.
+
+## Workspace materialisation and export records
+
+**Purpose.** Separates trusted Git control state from the content tree that may be
+mounted for untrusted execution.
+
+`BaseWorkspaceMetadata` binds a runtime workspace ID to task ID, manifest hash,
+repository URL, exact base commit, and tree ID. `CandidateWorkspaceMetadata` adds
+candidate and patch identity, patch byte count, base/candidate tree IDs,
+canonical-diff digest and byte count, and deterministic per-path/aggregate change
+statistics. Absolute control-workspace paths remain only on runtime handles. The
+candidate control repository is distinct from the base control repository;
+canonical diff bytes are stored separately as immutable evidence.
+
+`WorkspaceContentManifest` is a canonical, UTF-8-byte-ordered list of the exact
+stage-zero tracked entries exported for execution. Each entry contains a logical
+relative path, regular/symlink kind, Git mode and object ID, exported byte count,
+and SHA-256 digest of the exported bytes or symlink target. Directories are
+implicit in the paths. The manifest digest is the logical `workspace_digest`.
+
+`ExecutionWorkspaceExportMetadata` binds that digest to source role, task and
+manifest identity, exact base commit and source tree/index identity, optional
+candidate/patch identity, the full logical export policy plus its validated
+hash/version, exporter version, UTC creation time, manifest byte count, and
+file/directory/executable/symlink/byte/depth aggregates. It contains no host path.
+The execution path and descriptor/inode tokens are runtime-only and remain under
+the execution workspace manager's explicit cleanup ownership.
+
+Only modes `100644`, `100755`, and `120000` are representable. Non-stage-zero
+entries, gitlinks, special files, untracked paths, unsafe or portable-colliding
+names, unexpected hard links, assume-unchanged/skip-worktree or other unsupported
+index state, and symlinks that do not resolve within tracked content are export
+failures. Export failure categories are infrastructure or security evidence; they
+do not assert that the patch failed a test.
 
 ## `AgentRun`
 
@@ -324,38 +406,65 @@ cancelled, and timed-out invocations.
 - command as an argument vector, logical working directory, allowlisted
   non-secret environment-key names and values or canonical digest;
 - repository state (`task_id`, `task_manifest_hash`, base commit, optional patch
-  hash, dirty-state digest) and environment image reference/digest;
+  hash, and explicitly scoped pre-execution tracked-export digest) and environment
+  image reference/digest;
 - sandbox-policy name/version and declared CPU, memory, process, network, output,
   and timeout limits;
+- effective numeric UID/GID, workspace-tree-only writable-storage scope, separate
+  writable `/tmp` and `/dev/shm` sizes, inspected local image ID when available,
+  and owned container ID when one was created;
 - `started_at`, `ended_at`, `execution_duration_ms`, terminal status, and exit code
-  when a process started;
-- stdout and stderr artefact locations, digests, byte counts, truncation flags;
+  when a process started, plus an explicit timing scope;
+- stdout and stderr artefact locations, digests, retained and total observed byte
+  counts, and truncation flags;
+- produced artefact references, including retained JUnit XML when present;
+- cleanup reason, whether cleanup was attempted, and tri-state confirmation that
+  the owned container is absent;
 - executor name/version and result provenance.
 
 **Optional fields**
 
 - signal, timeout/cancellation reason, OOM/resource-limit evidence;
 - peak memory, CPU time, process count, disk and network counters where available;
-- container ID for local debugging, image build result, and retry-parent ID;
+- image build result and retry-parent ID;
 - produced artefact manifest and parsing warnings.
 
 **Identity and hashing.** `execution_id` is invocation-specific. An
 `execution_input_hash` covers command, logical workspace digest, image digest,
-explicitly allowlisted non-secret environment values, limits, and executor
-version. Secret values are omitted entirely—never serialised or hashed—and their
-absence may be recorded by key category only. Retries receive new IDs.
+explicitly allowlisted non-secret environment values, limits, UID/GID, writable
+tmpfs and shared-memory sizes, and executor version. `writable_storage_bytes`
+applies only to the complete bind-mounted workspace tree, including initial
+exported content; memory-backed writable allocations are separate and remain
+subject to the memory ceiling. Secret values are omitted entirely—never serialised
+or hashed—and their absence may be recorded by key category only. Retries receive
+new IDs.
 
 **Provenance.** Preserve exact argument boundaries, image digest, limits, exit
 semantics, clocks, stdout/stderr digests, executor version, and host capability
-warnings. A host path is translated to a logical workspace path before storage.
+warnings. The declared test command and instrumented execution command are
+distinct fields in their respective identities. A host path is translated to a
+logical workspace path before storage. The local-Docker result carries stable
+warnings for host-observed output/storage overshoot, non-preflighted daemon
+resource features, and the incomplete hostile-code boundary. The current recorder
+persists selected and inspected image identities, the owned container ID, cleanup
+reason/tri-state, bounded non-secret cleanup detail, and total observed stream bytes.
+Its timestamps are labelled `executor_lifecycle`: they surround
+image inspection, create/start/attach/state inspection and cleanup rather than
+claiming an independently measured container-process interval.
+Raw Docker start evidence is tri-state. When start/attach may have been invoked
+but container-state inspection fails or is malformed, the recorder preserves the
+full lifecycle timing, omits an unproven exit code, and emits `sandbox_error`
+rather than rewriting the outcome as `not_started`. Abnormal termination reasons
+retain the executor's bounded, sanitised primary diagnostic.
 
-**Serialisation and versioning.** JSON metadata plus external streams. Parsers may
-append derived records but never mutate raw exit status or logs.
+**Serialisation and versioning.** JSON metadata plus external exact captured stream
+prefixes. Parsers may append derived records but never mutate observed exit status
+or stream evidence.
 
 ## `TestResult`
 
 **Purpose.** Adds test-semantic information to an `ExecutionResult` while keeping
-raw process evidence available.
+captured process evidence available.
 
 **Required fields**
 
@@ -363,12 +472,13 @@ raw process evidence available.
   agent-run or verification-run owner, `task_id`, `task_manifest_hash`, and
   candidate or base workspace identity;
 - suite role (`original`, `targeted`, `strengthened`, `hidden`, `regression`, or
-  generated-test validation) and test command;
-- framework and parser/version;
+  generated-test validation), test command, and logical working directory;
+- framework, parser/version, canonical non-secret parser configuration, and its hash;
 - collected, passed, failed, errored, skipped, and deselected counts, with an
   explicit parse-completeness flag;
-- overall status, exit code, start/end timestamps, and duration;
-- raw output references and result provenance.
+- overall status, exit code, start/end timestamps, duration, and timing scope;
+- exact captured stdout/stderr-prefix references and result provenance; the linked
+  `ExecutionResult` records total observed bytes and truncation.
 
 **Optional fields**
 
@@ -376,20 +486,66 @@ raw process evidence available.
 - rerun history and flakiness classification;
 - coverage artefact and changed-line coverage;
 - generated-test ID, behavioural-claim IDs, mutation IDs, and validity checks;
-- environment-failure classification and restricted hidden-result reference.
+- environment-failure classification, immutable JUnit XML reference, and
+  restricted hidden-result reference.
 
 **Identity and hashing.** `test_result_id` identifies an execution and parser
-version. A test-definition hash covers collected test source/selection and command.
-Do not deduplicate away repetitions used to measure flakiness.
+version. A test-definition hash covers workspace, suite role, command, logical
+working directory, parser identity, and bounded parser-configuration hash. Do not
+deduplicate away repetitions used to measure flakiness.
 
-**Provenance.** Link every parsed outcome to raw logs and the execution record.
-Generated or strengthened tests also link to exact source bytes, creator, context,
-validation runs, and claim. Hidden-test results must expose only policy-approved
-aggregates to verifier components.
+**Provenance.** Link every parsed outcome to the retained bounded stdout/stderr
+prefixes, the exact JUnit artefact when capture succeeds, and the execution record.
+The implemented pytest parser never infers counts or a pass from terminal prose.
+It accepts bounded, strict UTF-8 XML without namespaces, DTDs, or entity
+declarations; incrementally bounds elements, suites, cases, tags, namespaces, and
+depth before full-tree parsing; and requires suite attributes to match represented
+testcase outcomes. Missing, replaced, changing, oversized, malformed, or
+inconsistent JUnit produces `not_parsed`/inconclusive evidence rather than guessed
+semantics. Pytest JUnit does not encode deselected items, so deselected is recorded
+as zero with an explicit warning. Repository-controlled hooks and configuration
+can influence what pytest writes, and same-UID repository code can write the
+reserved inode, so the inode check proves path continuity rather than authorship.
+Parsed JUnit remains framework-reported evidence rather than an independent
+correctness oracle. A complete all-skipped report is inconclusive rather than
+passed. Generated or strengthened tests also link to exact source bytes, creator,
+context, validation runs, and claim. Hidden-
+test results must expose only policy-approved aggregates to verifier components.
 
 **Serialisation and versioning.** JSON summary, optional JSONL per-test records,
 and external JUnit/coverage artefacts. Re-parsing creates a new derived version
 linked to the same raw execution.
+
+The current command instrumenter supports direct `pytest`, or `-m pytest` through
+`python`, `python3`, or `python3.12`, as argument vectors. Shells, wrappers, and
+manifest-selected JUnit destinations are rejected rather than guessed. It adds
+one fixed `/workspace/.patchproof-results/pytest-junit.xml` destination. The
+workspace manager precreates that file and captures it only when the directory
+and file retain their device/inode/mode identity and the file's size and
+timestamps remain consistent across a bounded read.
+
+## `OriginalTestBatchRecord`
+
+**Purpose.** Provides a host-path-free index for the implemented paired original-
+test slice without claiming a patch verdict.
+
+The record binds verification run, task revision, candidate, exact base and patch,
+environment-image digest, and sandbox-policy version. It references the successful
+acquisition attempt and metadata, host-path-free materialisation record, final
+incremental attempt record, submitted patch artefact, canonical diff, two export metadata records and
+content manifests per declared command, and one baseline plus one candidate
+`ExecutionResult`/`TestResult` record per command.
+All baseline commands run before all candidate commands, and every invocation
+uses a fresh export. Cardinality validation prevents a partially indexed batch
+from appearing complete. `OriginalTestAttemptRecord` is written before execution,
+updated after every command, and finalised as succeeded or failed. Each entry
+indexes an export and, when recording completed, its execution/test records. Typed
+mid-batch failures carry the latest failed attempt-record reference, including a
+partial export when execution did not start. A final batch-persistence failure
+likewise emits and returns a complete failed attempt record instead of exposing the
+earlier success record as its evidence index. This does not replace the unresolved
+global run index or crash-recovery protocol in Q-008. Batch presence alone does not
+mean the tests passed or that the verification run is terminal.
 
 ## `VerificationFinding`
 
@@ -559,6 +715,12 @@ analysis reruns create explicitly linked outputs.
   candidates or results to a mutable task using `task_id` alone.
 - Validate all paths as logical artefact references and all command fields as
   argument arrays, not interpolated shell strings.
+- Keep process termination and cleanup orthogonal. `confirmed_absent` requires an
+  attempted daemon-backed absence check; failed or unverifiable cleanup cannot be
+  represented as success merely because the command exited.
+- Never derive test counts or pass/fail status from human-oriented stdout/stderr.
+  Structured evidence that cannot be bounded and validated remains explicitly
+  unparsed.
 - Use additive schema evolution when possible. Meaning changes require a major
   schema version and an explicit migration.
 - Store original records and migration lineage. Never rewrite raw evidence to fit

@@ -13,11 +13,15 @@ from patchproof.sandbox.models import (
     BaseWorkspace,
     EnvironmentFailureCategory,
     EnvironmentImage,
+    ExecutionCleanupReason,
     ExecutionPurpose,
     ExecutionResult,
+    ExecutionStartState,
     ExecutionTerminalState,
+    ExecutionTimingScope,
     NetworkPolicy,
     ParseCompleteness,
+    ParserConfiguration,
     RepositoryState,
     ResourceLimit,
     ResultOrigin,
@@ -43,6 +47,7 @@ from patchproof.sandbox.models import (
 from patchproof.sandbox.models import (
     TestSuiteRole as SuiteRole,
 )
+from patchproof.serialization import canonical_model_digest
 
 SHA256 = "sha256:" + ("a" * 64)
 OTHER_SHA256 = "sha256:" + ("b" * 64)
@@ -120,7 +125,7 @@ def _execution_data() -> dict[str, object]:
             base_commit=COMMIT,
             workspace_digest=SHA256,
             patch_hash=None,
-            dirty_state_digest=OTHER_SHA256,
+            dirty_state_digest=SHA256,
         ),
         "environment_image": EnvironmentImage(
             reference="registry.example/patchproof-python@sha256:" + ("a" * 64),
@@ -132,6 +137,8 @@ def _execution_data() -> dict[str, object]:
             limits=_limits(),
         ),
         "terminal_state": ExecutionTerminalState.EXITED,
+        "command_start_state": ExecutionStartState.CONFIRMED_STARTED,
+        "timing_scope": ExecutionTimingScope.EXECUTOR_LIFECYCLE,
         "started_at": STARTED_AT,
         "ended_at": ENDED_AT,
         "execution_duration_ms": 2_000,
@@ -140,6 +147,8 @@ def _execution_data() -> dict[str, object]:
         "stderr": _artifact("executions/execution-001/stderr.txt", byte_count=0),
         "stdout_truncated": False,
         "stderr_truncated": False,
+        "stdout_total_bytes": 10,
+        "stderr_total_bytes": 0,
         "executor_name": "docker-executor",
         "executor_version": "0.1.0",
         "result_origin": ResultOrigin.OBSERVED,
@@ -147,6 +156,10 @@ def _execution_data() -> dict[str, object]:
 
 
 def _test_result_data() -> dict[str, object]:
+    parser_configuration = ParserConfiguration(
+        schema_version="1",
+        values=(("max_bytes", 1024),),
+    )
     return {
         "schema_version": "1",
         "created_at": ENDED_AT,
@@ -163,9 +176,12 @@ def _test_result_data() -> dict[str, object]:
         ),
         "suite_role": SuiteRole.ORIGINAL,
         "test_command": ("python", "-m", "pytest", "-q"),
+        "logical_cwd": ".",
         "framework": Framework.PYTEST,
         "parser_name": "pytest-summary",
         "parser_version": "1",
+        "parser_configuration": parser_configuration,
+        "parser_configuration_hash": canonical_model_digest(parser_configuration),
         "parse_completeness": ParseCompleteness.COMPLETE,
         "counts": ParsedTestCounts(
             collected=2,
@@ -177,12 +193,14 @@ def _test_result_data() -> dict[str, object]:
         ),
         "status": ParsedTestStatus.PASSED,
         "execution_terminal_state": ExecutionTerminalState.EXITED,
+        "timing_scope": ExecutionTimingScope.EXECUTOR_LIFECYCLE,
         "exit_code": 0,
         "started_at": STARTED_AT,
         "ended_at": ENDED_AT,
         "execution_duration_ms": 2_000,
         "raw_stdout": _artifact("executions/execution-001/stdout.txt"),
         "raw_stderr": _artifact("executions/execution-001/stderr.txt", byte_count=0),
+        "junit_xml": _artifact("executions/execution-001/pytest-junit.xml"),
         "result_origin": ResultOrigin.OBSERVED,
     }
 
@@ -282,6 +300,9 @@ def test_environment_image_reference_and_digest_must_match() -> None:
     with pytest.raises(ValidationError, match="one OCI reference"):
         EnvironmentImage(reference="@" + SHA256, digest=SHA256)
 
+    with pytest.raises(ValidationError, match="named reference"):
+        EnvironmentImage(reference="--runtime-option@" + SHA256, digest=SHA256)
+
 
 @pytest.mark.parametrize("environment_key", ["BAD=VALUE", "BAD\nKEY", "9INVALID"])
 def test_environment_keys_use_portable_names(environment_key: str) -> None:
@@ -317,10 +338,29 @@ def test_execution_accepts_both_discriminated_owner_types() -> None:
         ExecutionResult.model_validate(data)
 
 
+def test_execution_records_runtime_writable_allocations_together() -> None:
+    incomplete = _execution_data()
+    incomplete.update(
+        run_as_uid=1000,
+        run_as_gid=1000,
+        writable_tmpfs_bytes=8 * 1024 * 1024,
+    )
+    with pytest.raises(ValidationError, match="shared-memory size"):
+        ExecutionResult.model_validate(incomplete)
+
+    complete = dict(incomplete)
+    complete["writable_shm_bytes"] = 8 * 1024 * 1024
+    execution = ExecutionResult.model_validate(complete)
+
+    assert execution.sandbox.limits.writable_storage_scope == "workspace_tree"
+    assert execution.writable_shm_bytes == 8 * 1024 * 1024
+
+
 def test_execution_distinguishes_not_started_exited_and_timed_out() -> None:
     not_started_data = _execution_data()
     not_started_data.update(
         terminal_state=ExecutionTerminalState.NOT_STARTED,
+        command_start_state=ExecutionStartState.NOT_STARTED,
         started_at=None,
         ended_at=None,
         execution_duration_ms=None,
@@ -343,6 +383,21 @@ def test_execution_distinguishes_not_started_exited_and_timed_out() -> None:
     )
     timed_out = ExecutionResult.model_validate(timed_out_data)
     assert timed_out.terminal_state is ExecutionTerminalState.TIMED_OUT
+
+    unknown_start = _execution_data()
+    unknown_start.update(
+        terminal_state=ExecutionTerminalState.SANDBOX_ERROR,
+        command_start_state=ExecutionStartState.UNKNOWN,
+        exit_code=None,
+        termination_reason="sandbox lifecycle evidence was incomplete",
+    )
+    result = ExecutionResult.model_validate(unknown_start)
+    assert result.command_start_state is ExecutionStartState.UNKNOWN
+
+    unknown_exit = _execution_data()
+    unknown_exit["command_start_state"] = ExecutionStartState.UNKNOWN
+    with pytest.raises(ValidationError, match="unknown command start"):
+        ExecutionResult.model_validate(unknown_exit)
 
 
 @pytest.mark.parametrize(
@@ -388,6 +443,56 @@ def test_execution_records_resource_limit_separately_from_timeout() -> None:
     )
     result = ExecutionResult.model_validate(data)
     assert result.resource_limit is ResourceLimit.MEMORY
+
+
+def test_execution_records_cleanup_without_rewriting_command_termination() -> None:
+    data = _execution_data()
+    data.update(
+        cleanup_reason=ExecutionCleanupReason.STILL_PRESENT,
+        cleanup_attempted=True,
+        cleanup_confirmed_absent=False,
+    )
+
+    result = ExecutionResult.model_validate(data)
+
+    assert result.terminal_state is ExecutionTerminalState.EXITED
+    assert result.cleanup_reason is ExecutionCleanupReason.STILL_PRESENT
+
+    data["cleanup_confirmed_absent"] = True
+    with pytest.raises(ValidationError, match="unverified cleanup"):
+        ExecutionResult.model_validate(data)
+
+    not_required = _execution_data()
+    not_required["cleanup_confirmed_absent"] = True
+    with pytest.raises(ValidationError, match="not required"):
+        ExecutionResult.model_validate(not_required)
+
+
+def test_execution_stream_totals_reconstruct_truncation() -> None:
+    smaller = _execution_data()
+    smaller["stdout_total_bytes"] = 9
+    with pytest.raises(ValidationError, match="smaller than retained"):
+        ExecutionResult.model_validate(smaller)
+
+    inconsistent = _execution_data()
+    inconsistent["stdout_total_bytes"] = 11
+    with pytest.raises(ValidationError, match="truncation must agree"):
+        ExecutionResult.model_validate(inconsistent)
+
+    truncated = _execution_data()
+    truncated.update(stdout_total_bytes=11, stdout_truncated=True)
+    assert ExecutionResult.model_validate(truncated).stdout_total_bytes == 11
+
+
+def test_repository_state_explicitly_scopes_pre_execution_digest() -> None:
+    with pytest.raises(ValidationError, match="must equal workspace digest"):
+        RepositoryState(
+            task_id="fixture/example-1",
+            task_manifest_hash=SHA256,
+            base_commit=COMMIT,
+            workspace_digest=SHA256,
+            dirty_state_digest=OTHER_SHA256,
+        )
 
 
 def test_baseline_and_candidate_purposes_require_matching_repository_states() -> None:
@@ -530,12 +635,49 @@ def test_passing_and_failing_test_statuses_require_matching_counts() -> None:
         skipped=0,
         deselected=0,
     )
-    with pytest.raises(ValidationError, match="passing tests cannot contain failed"):
+    with pytest.raises(ValidationError, match="at least one passed test"):
         ParsedTestResult.model_validate(data)
 
     data.update(status=ParsedTestStatus.FAILED, exit_code=1)
     result = ParsedTestResult.model_validate(data)
     assert result.status is ParsedTestStatus.FAILED
+
+
+@pytest.mark.parametrize(
+    "counts",
+    [
+        ParsedTestCounts(
+            collected=0,
+            passed=0,
+            failed=0,
+            errored=0,
+            skipped=0,
+            deselected=0,
+        ),
+        ParsedTestCounts(
+            collected=2,
+            passed=0,
+            failed=0,
+            errored=0,
+            skipped=2,
+            deselected=0,
+        ),
+    ],
+)
+def test_passing_status_requires_at_least_one_passed_test(counts: ParsedTestCounts) -> None:
+    data = _test_result_data()
+    data["counts"] = counts
+
+    with pytest.raises(ValidationError, match="at least one passed test"):
+        ParsedTestResult.model_validate(data)
+
+
+def test_parsed_pytest_result_requires_retained_junit_evidence() -> None:
+    data = _test_result_data()
+    data["junit_xml"] = None
+
+    with pytest.raises(ValidationError, match="require retained JUnit"):
+        ParsedTestResult.model_validate(data)
 
 
 def test_restricted_hidden_output_is_only_allowed_for_hidden_suite() -> None:

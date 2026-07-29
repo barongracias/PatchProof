@@ -5,9 +5,14 @@
 PatchProof's first strong version is a local-first, Python- and pytest-focused verification and evaluation harness for coding-agent candidate patches. Given a task, repository URL, immutable base commit, candidate patch, and optional agent run with trajectory, it should reproduce the repository in constrained local Docker execution, collect deterministic evidence, run bounded issue-conditioned verification, and produce a static evidence-backed verification report with a transparent risk assessment.
 
 The current phase is **Phase 1: repository and deterministic execution foundation**. Immutable task
-inputs and local artefact primitives are implemented, while Git acquisition and Docker execution
-remain pending. Documents and interfaces may describe planned capabilities that are not implemented.
-Current behaviour must be established from the code and tests; no benchmark performance, reliability,
+inputs and local artefact primitives are implemented alongside curated public-HTTPS Git acquisition,
+isolated exact patch application, deterministic tracked-entry export into fresh `.git`-free trees,
+constrained local-Docker lifecycle orchestration, bounded pytest JUnit parsing, and a typed retained
+baseline/candidate evidence path. Phase 1 is still in progress: production HTTPS acquisition has only
+fake-runner coverage, actual-Git integration uses a test-only local provider, no approved pinned local
+image has been available for the opt-in live-Docker tests, and the repeatability/adversarial exit gate
+and public end-to-end CLI remain open. Documents may describe later planned capabilities; current
+behaviour must be established from code and measured tests. No benchmark performance, reliability,
 latency, or cost result may be claimed until it is measured and traceable to experiment artefacts.
 
 ## Target user

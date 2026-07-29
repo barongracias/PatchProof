@@ -8,10 +8,14 @@ verification report. It verifies patches; it is not a general patch-generation a
 ## Current phase
 
 The project is in **Phase 1: deterministic execution foundation**. Immutable task schemas, manifest
-validation/hashing, local content-addressed blobs, and execution record schemas exist; Git
-acquisition, patch application, and constrained Docker execution are still pending. Do not mistake
-interfaces or plans for implemented capability, and do not claim benchmark or evaluation results
-that have not actually been measured.
+validation/hashing, local content-addressed blobs, curated HTTPS Git acquisition, isolated exact
+patch application, tracked-content execution export, constrained local-Docker orchestration, bounded
+pytest JUnit parsing, and a typed baseline/candidate evidence path exist. Phase 1 is not complete:
+the full repeatability/adversarial exit gate remains open, production HTTPS acquisition has not yet
+been exercised against a real remote in integration tests, and the opt-in live-Docker tests have not
+run because no approved digest-pinned fixture image is locally available. Do not mistake unit-tested
+interfaces or simulated daemon evidence for measured end-to-end capability, and do not claim
+benchmark or evaluation results that have not actually been measured.
 
 ## Read before changing code
 

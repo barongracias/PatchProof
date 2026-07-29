@@ -1,8 +1,12 @@
 # System architecture
 
-Status: proposed architecture for the Python/pytest MVP. This document is the
-source of truth for component boundaries. It describes interfaces and data flow;
-it is not an implementation specification for every internal class.
+Status: accepted architecture for the Python/pytest MVP. This document is the
+source of truth for component boundaries. A deterministic Phase 1 slice now
+implements repository acquisition, exact base/candidate materialisation,
+tracked-content export, constrained local-Docker execution, and pytest JUnit
+evidence recording. The broader context, verifier, risk, and report pipeline is
+still proposed; this document must not be read as evidence that those components
+or a complete end-to-end CLI are implemented.
 
 ## Architectural goals
 
@@ -103,6 +107,75 @@ The arrows show logical dependencies, not permission to bypass the sandbox.
 For example, proposed tests enter the isolated execution plane as untrusted code;
 the model-dependent service never executes them directly.
 
+### Implemented Phase 1 execution slice
+
+The currently composable path is deliberately narrower than the full diagram:
+
+```mermaid
+flowchart LR
+    Manifest[Validated task manifest] --> Acquire[HTTPS Git acquisition]
+    Patch[Immutable patch artefact] --> Pair[Base/candidate materialiser]
+    Acquire --> Bare[Acquired bare object store]
+    Bare --> Pair
+    Pair --> Control[Separate run-local Git control repositories]
+    Control --> Export[Stage-zero tracked-content exporter]
+    Export --> Tree[Fresh .git-free execution tree per command]
+    Tree --> Docker[Constrained local Docker lifecycle]
+    Docker --> Streams[Bounded stdout/stderr]
+    Docker --> JUnit[Reserved JUnit XML]
+    Streams --> Records[ExecutionResult and TestResult records]
+    JUnit --> Records
+    Records --> Artefacts[Content-addressed evidence and batch index]
+```
+
+`GitRepositoryAcquirer` accepts only a curated, credential-free HTTPS origin and
+an exact full commit. It creates a bare object store without a checkout and emits
+host-path-free success or failure evidence. `WorkspaceMaterializer` then creates
+distinct standalone base and candidate control repositories. Their primary
+object databases and index state are run-local; an alternates file points at the
+acquired store, which the command surface treats as read-only. The candidate is
+bound to the exact task, commit, patch digest, and byte count, checked with the
+non-repairing apply policy, then applied only to its own index. A failed
+`git apply --check` is classified as patch rejection only after PatchProof proves
+that HEAD, the clean worktree, the stage-zero index, and the index tree still equal
+the exact base. A failed health check or Git command/controller/inspection failure
+after a successful check is infrastructure failure; candidate-specific forbidden
+or invalid resulting state remains a typed patch-validation failure.
+
+Control repositories contain `.git` and are never mounted into Docker.
+`WorkspaceExporter` revalidates the stage-zero index, exact worktree contents,
+commit, and tree; rejects untracked, special, colliding, cross-device, or unsafe
+paths; and copies only approved regular files and internal symlinks into a fresh
+owner-only tree. It retains executable and symlink semantics and emits a
+canonical content manifest plus host-path-free export metadata. Each declared
+command receives a fresh base or candidate export, so commands do not share
+filesystem mutations.
+
+`OriginalTestRunner` currently supports direct `pytest` and
+`python -m pytest` argument vectors. It runs all baseline commands and then all
+candidate commands, reserves one fixed result path, adds deterministic JUnit
+instrumentation, and records exact bounded stdout/stderr prefixes with observed
+byte and truncation metadata, exact JUnit bytes when reserved capture succeeds,
+parsed test aggregates, acquisition and materialisation records, export records,
+the submitted patch, canonical diff, and a paired batch index in the artefact
+store. It writes an incremental attempt index after each command and returns its
+latest durable reference on a typed mid-batch failure, so completed and partially
+exported evidence remains addressable. JUnit is parsed only when bounded,
+inode-revalidated XML is structurally self-consistent; terminal prose is never
+interpreted as a passing test result. Inode continuity does not prove authorship:
+repository code runs as the same UID and can write the reserved file. JUnit is
+therefore structured framework-reported evidence rather than an independent
+oracle.
+
+This path begins from an already loaded task, stored patch, running
+`VerificationRun`, and successful typed acquisition outcome. Acquisition and
+execution components exist, but one public command does not yet compose every input,
+lifecycle transition, finding, risk assessment, and report. Production HTTPS
+acquisition has adversarial fake-runner coverage; real-Git integration uses a
+separate local fixture handle that cannot be selected by a production manifest.
+The Docker lifecycle has extensive fake-client tests, but no live container run
+has been measured against a locally available pinned image.
+
 ## High-level execution sequence
 
 1. **Ingest and freeze inputs.** Validate the task manifest, resolve the base
@@ -110,22 +183,27 @@ the model-dependent service never executes them directly.
    inputs, capture the verifier configuration, and create an invocation-specific
    `VerificationRun`. Do not expose benchmark gold patches or hidden-test outcomes
    to verification components.
-2. **Prepare an immutable base.** Fetch or use an approved repository cache,
-   verify the requested full commit object ID, create a clean worktree, and select
+2. **Prepare an immutable base.** Fetch or use an approved repository store,
+   verify the requested full commit object ID, create clean isolated control
+   repositories, and select
    a trusted image pinned by digest. Repository acquisition happens outside the
    runtime container under the curated HTTPS-only, no-credential Git policy in
    the security document. Repository-authored environment builds are deferred
    until a separate constrained builder is designed and tested.
-3. **Establish the baseline.** In a clean base-commit workspace, run the declared
+3. **Establish the baseline.** In a fresh tracked-content export of the clean
+   base-commit workspace, run the declared
    original test commands and record exact commands, exit codes, timing, resource
    status, and logs. A broken or non-reproducible baseline is an environment or
    task condition, not automatically a candidate-patch failure.
-4. **Materialise the candidate.** Create a separate workspace from the same base,
-   apply the candidate patch without fuzzy or implicit conflict resolution, and
-   calculate changed files and lines. Record patch-application and test-integrity
-   findings before executing repository code.
-5. **Run candidate checks.** Run the unmodified original test suite on the
-   candidate workspace. Preserve results even when a command fails or times out.
+4. **Materialise the candidate.** Create a separate control repository from the
+   same base, apply the candidate patch without fuzzy or implicit conflict
+   resolution, and calculate changed files and lines. Record patch-application
+   evidence and, once its verifier is implemented, test-integrity findings before
+   treating test outcomes as trustworthy.
+5. **Run candidate checks.** Export a fresh `.git`-free candidate tree per
+   command and run the declared original test suite. Preserve results even when a
+   command fails or times out. In the implemented pytest slice, semantic counts
+   come only from validated JUnit XML; missing or invalid XML is inconclusive.
 6. **Construct repository context.** Use deterministic search, diff analysis,
    symbol extraction, test mapping, and dependency metadata first. Produce a
    bounded, provenance-bearing context bundle rather than an undocumented prompt.
@@ -165,7 +243,7 @@ provider implementation.
 |---|---|---|
 | `artifacts` | Immutable content-addressed blobs, validated logical references, local integrity checks | Task semantics, report claims, untrusted archive extraction by default |
 | `tasks` | Manifest validation, repository coordinates, input hashing, task provenance | Checkout side effects, agent calls, risk decisions |
-| `sandbox` | Checkout/worktree lifecycle, patch application, container invocation, limits, command results | Behavioural interpretation, report prose, provider APIs |
+| `sandbox` | Acquisition, control/execution workspace lifecycle, patch application, container invocation, limits, command results | Behavioural interpretation, report prose, provider APIs |
 | `context` | Diff-aware repository indexing, bounded context bundles, source references | Hidden benchmark data, patch modification, final risk policy |
 | `agents` | Patch-producer and verifier-agent adapters, provider normalisation, budget accounting | Direct host execution, canonical result storage, final verdicts |
 | `verification` | Test selection/generation workflow, test validation, regression, mutation, coverage and edit-integrity modules | Global policy thresholds, agent-provider logic |
@@ -186,7 +264,9 @@ Initial interfaces should be deliberately narrow:
 - `TaskStore`: load and validate task manifests;
 - `VerificationRunStore`: create, append to, finalise, and resume invocation
   records without confusing them with agent or experiment runs;
-- `RepositoryProvider`: acquire an exact commit and create isolated workspaces;
+- `RepositoryProvider`: acquire an exact commit and create isolated control
+  workspaces; the implemented boundaries are `GitRepositoryAcquirer`,
+  `WorkspaceMaterializer`, and `WorkspaceExporter`;
 - `SandboxRunner`: execute an argument vector under a declared environment and
   resource policy, returning an `ExecutionResult`;
 - `ContextBuilder`: create a bounded context bundle with source references;
@@ -237,11 +317,31 @@ artefacts/
   reports/<report-id>/report.md
 ```
 
-Large stdout, stderr, traces, diffs, generated tests, coverage data, and mutation
-outputs are stored as blobs referenced by digest. Metadata records use repository-
-relative or store-relative locations, never developer-machine absolute paths.
-Raw and rendered artefacts must be distinguishable. Retention, redaction, and
-safe artefact extraction are security concerns, not merely storage details.
+Bounded captured stdout/stderr prefixes, traces, diffs, generated tests, coverage
+data, and mutation outputs are stored as blobs referenced by digest. Metadata
+records use repository-relative or store-relative locations, never
+developer-machine absolute paths. Raw and rendered artefacts must be
+distinguishable. Retention, redaction, and safe artefact extraction are security
+concerns, not merely storage details.
+
+Acquisition and materialisation emit host-path-free metadata, while their runtime
+repository and workspace handles retain paths and are deliberately not
+persistable. The implemented `OriginalTestRunner` stores canonical workspace
+content manifests, export metadata with the complete logical export policy, the
+canonical candidate diff, exact bounded test stdout/stderr prefixes, exact JUnit
+bytes when reserved capture succeeds, `ExecutionResult` and `TestResult` JSON, and
+a paired original-test batch index. The batch references the exact acquisition
+attempt/success metadata, materialisation record, successful incremental attempt
+record, exports, and executions. A typed failure carries the latest durable
+failed attempt index on a mid-batch or final-batch persistence failure, although
+there is no cross-process run index or crash-recovery protocol yet. Acquisition
+command evidence stores stream digests and sizes rather than placing raw Git
+streams in the artefact store. Cleanup status is independent of the primary process
+terminal state, so an exited command cannot hide an unverified container cleanup.
+When execution-tree removal is unsafe or fails, the typed in-process error retains
+a runtime-only workspace lease so the caller can retry bounded removal after
+independently establishing container absence; that lease and its host path never
+enter persisted evidence.
 
 The first `LocalArtifactStore` increment supports one active control-plane process
 per store root, and callers must serialize access. Shared-writer and cross-process
@@ -251,10 +351,25 @@ one root until that contract exists.
 
 ## Local and future managed execution
 
-The first implementation runs the control plane, artefact store, report renderer,
-and Docker-backed execution on a developer or CI host. Model API calls, if used,
-originate from the trusted control plane with an allowlisted configuration; no
-credentials enter the repository container.
+The first implementation runs the control plane, artefact store, and
+Docker-backed execution on a developer or CI host. The Docker client uses an
+explicit trusted executable, explicit local Unix socket, and empty explicit
+Docker configuration; it does not inherit ambient Docker configuration. Model
+API calls, if used, originate from the trusted control plane with an allowlisted
+configuration; no credentials enter the repository container.
+
+Docker images must already exist locally under a named SHA-256 digest reference;
+the executor uses pull denial and does not build or fetch images. The current
+repository has not measured a live Docker execution because no approved pinned
+fixture image was locally available. Directory and captured-output limits that
+are enforced by host polling can overshoot between observations, Docker daemon
+resource-feature support is not preflighted, and Docker is not a complete hostile-
+code boundary. A per-invocation ownership label and exact configuration checks
+protect normal cleanup, but there is no crash-recovery orphan-container reaper.
+The storage field scopes the bind workspace; `/tmp` and `/dev/shm` are separately
+recorded memory-backed allocations. When container absence is unverified, the
+execution tree is retained under an unusable unpredictable quarantine rather than
+being unlinked beneath a possible surviving bind mount.
 
 Later, an execution request may be submitted to an ephemeral managed job such as
 a tightly configured Cloud Run Job or VM-backed worker. The boundary should be a
@@ -276,6 +391,13 @@ stored report remain the primary MVP workflow.
 
 - Checkout, environment, timeout, parser, and model-service failures are recorded
   separately from candidate-patch findings.
+- Exact patch-check rejection is distinct from failure of Git after a successful
+  check. Export failures, malformed JUnit, and unverified cleanup are likewise
+  infrastructure or evidence conditions rather than test failures.
+- Paired original tests persist a running attempt index before execution and
+  update it after each command. A typed mid-batch failure returns the latest
+  failed index instead of orphaning earlier content-addressed records, while the
+  cross-process/crash recovery index remains unresolved in Q-008.
 - A failed baseline prevents comparisons that require a healthy baseline, but it
   does not erase independent static findings.
 - Every module declares prerequisites and emits `not_run` with a reason when they
@@ -285,6 +407,9 @@ stored report remain the primary MVP workflow.
 - A terminal verification run means the available workflow stopped and its
   artefacts were committed; a completed report does not mean the candidate patch
   is correct.
+- Bounded no-follow cleanup can deliberately leave an unusable quarantine or
+  runtime directory when inode, ownership, device, entry-count, or depth checks
+  fail. Retention is safer than following or deleting an unverified replacement.
 
 Architecture changes that move responsibilities across these boundaries require
 an entry in [13_DECISION_LOG.md](13_DECISION_LOG.md) and corresponding updates to

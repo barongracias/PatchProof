@@ -55,7 +55,10 @@ files = ["src", "tests"]
 [tool.pytest.ini_options]
 addopts = "-ra --strict-config --strict-markers"
 testpaths = ["tests"]
-markers = ["integration: tests that cross a process, Git, Docker, or persistence boundary"]
+markers = [
+  "integration: tests that cross a process, Git, Docker, or persistence boundary",
+  "live_docker: opt-in tests requiring an explicitly configured local Docker daemon and pinned fixture image",
+]
 
 [tool.coverage.run]
 branch = true

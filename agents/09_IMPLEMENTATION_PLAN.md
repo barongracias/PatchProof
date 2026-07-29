@@ -24,12 +24,45 @@ The sequencing rules are:
 
 **Indicative cadence:** Weekend 1.
 
-**Implementation status (2026-07-20): In progress.** The first increment implements
+**Implementation status (2026-07-28): In progress.** The current increment implements
 strict version-1 task and execution records, duplicate-safe YAML/JSON loading,
 canonical task hashing, content-addressed owner-only local blob storage, and a
-`patchproof task validate` command. Repository acquisition, patch application,
-Docker execution, test-result parsing, adversarial integration fixtures, and the
-repeatability exit gate remain open; Phase 1 is not complete.
+`patchproof task validate` command. It now also implements bounded trusted-tool
+process execution; curated public-HTTPS Git acquisition; distinct run-local base and
+candidate control repositories; exact non-repairing patch application; deterministic
+tracked-entry export into fresh `.git`-free execution trees; a verified local-Docker
+configuration and lifecycle; strict bounded pytest JUnit parsing; typed baseline/
+candidate execution and retained bounded stdout/stderr prefixes, conditionally
+captured JUnit, diff, and export evidence; incremental partial-failure indexes that
+link acquisition, materialisation, exports, and completed executions; and doctor
+checks for the explicit runtime, Git executable, Docker executable, Unix socket,
+and isolated Docker configuration.
+
+Production acquisition policy and failure handling are covered through a fake Git
+runner. Actual-Git integration tests use a separate test-only local repository
+provider that production manifests cannot select, and prove control-workspace
+isolation, patch handling, traversal rejection, cleanup safety, and acquired-store
+stability. Docker lifecycle and configuration verification have adversarial
+fake-client coverage, while two real-daemon tests are opt-in and currently skip: no
+approved digest-pinned fixture image is locally available and no image is pulled
+automatically. A clean-state repeatability run across production HTTPS acquisition,
+real Docker execution, and persisted paired evidence has therefore not been
+measured. The public end-to-end CLI, remaining live adversarial coverage, and the
+Phase 1 exit gate remain open; Phase 1 is not complete.
+
+The implemented controls have explicit residual limitations. Output and writable-
+tree ceilings are polling-based and can overshoot; Docker is not a complete hostile-
+code boundary; daemon resource-feature support is not preflighted; a control-plane
+crash has no independent orphan-container reaper; and the acquired object store is
+still writable by the host user even though workspace Git commands treat it as
+read-only. Pytest JUnit is structured pytest-reported evidence, not an independent
+oracle: repository-controlled tests, hooks, and plugins can influence it. Failed
+bounded cleanup or unverified container absence can leave an unusable
+quarantined/runtime tree for manual handling. The writable-storage field limits the
+bind workspace tree; `/tmp` and `/dev/shm` are separate recorded memory-backed
+allocations.
+Recorded test timing covers the full Docker executor lifecycle rather than an
+independently measured container-process interval.
 
 ### Objectives
 
@@ -87,8 +120,9 @@ repeatability exit gate remain open; Phase 1 is not complete.
 - The same frozen fixture task and candidate patch can be run twice from a clean
   state with matching input hashes, environment identity, commands, and classified
   outcomes.
-- The base and candidate are tested in distinct, auditable states; raw outputs and
-  metadata are retained.
+- The base and candidate are tested in distinct, auditable states; exact bounded
+  stdout/stderr prefixes with total-byte/truncation metadata, exact bounded JUnit
+  when capture succeeds, and structured metadata are retained.
 - Patch-application, timeout, baseline-failure, candidate-failure, and success paths
   have automated tests.
 - Every mandatory Phase 1 sandbox control is either enforced and covered by an

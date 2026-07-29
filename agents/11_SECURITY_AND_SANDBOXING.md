@@ -1,8 +1,11 @@
 # Security and sandboxing
 
-Status: accepted threat model and proposed MVP controls. This document describes
-minimum requirements, not a claim that the current Phase 1 increment implements
-every control. The Docker execution profile remains pending.
+Status: accepted threat model and MVP controls. The current Phase 1 increment
+implements a substantial deterministic subset for bounded trusted processes, Git
+acquisition and workspaces, tracked-content export, local-Docker lifecycle, and
+pytest evidence capture. This document still describes minimum requirements, not
+a claim that every control is implemented. No live Docker container execution has
+yet been measured against an approved locally available pinned image.
 
 ## Security position
 
@@ -85,6 +88,28 @@ Automated tests may inject PatchProof-owned synthetic repositories through a
 separate test-only fixture provider. That provider is not addressable from an
 external task manifest and does not establish support for local repository paths.
 
+The implementation applies the HTTPS, trusted-host, no-credential, no-proxy,
+no-redirect, exact-object-format/commit, no-tag, no-gitlink, bounded-output,
+bounded-object-count, and polled directory-size policy to a fresh owner-only bare
+destination. It records host-path-free per-stage stream digests/sizes and cleanup
+disposition for success and failure. Production HTTPS tests currently use an
+adversarial fake Git runner. Actual-Git integration tests use only the test-local
+fixture handle described above, so they do not establish that a network fetch has
+been measured.
+
+The acquired store is treated as read-only by the subsequent exact Git command
+surface. It is nevertheless writable by the same host user; it is not mounted
+read-only or protected against a malicious same-UID host process. Acquisition and
+workspace Git clients require an absolute direct regular executable owned by root
+or the effective user, reject group/world-writable and set-ID files, hash its exact
+bytes, and revalidate inode, metadata, and content before and after each command.
+Acquisition evidence persists the content digest without the host path. This
+detects changes but cannot make the path lookup and kernel `exec` atomic against a
+malicious same-UID host process; the workspace materialisation record also does not
+yet persist the complete workspace-runtime policy or executable digest. These are
+remaining host-isolation and provenance limitations, not properties to infer away
+from passing integration tests.
+
 ### Filesystem access
 
 Malicious code may read mounted files, modify evidence, fill disks, or probe procfs
@@ -101,6 +126,28 @@ Trusted artefact and temporary-run roots are owner-controlled real directories,
 created with mode `0700` on POSIX, and must not be symlinks or traverse
 repository-controlled symlink components. Existing paths with unsafe ownership,
 type, or group/other permissions fail preflight rather than being followed.
+
+The implemented Git materialiser creates separate, standalone run-local base and
+candidate control repositories. Each has its own object/index state and a narrow
+alternates reference to the acquired object store. The Git client accepts only
+the exact inspection and non-repairing patch commands required by the
+materialiser, disables protocols, hooks, filters, external diff, paging,
+credentials, inherited configuration, and proxy/SSH-related environment, and
+monitors each process. Candidate bytes are applied only after exact task, commit,
+digest, byte-count, and non-mutating `git apply --check` binding. A check rejection
+is kept distinct from a later Git or controller failure.
+
+Those control repositories contain `.git` and are never Docker workspaces. The
+execution exporter walks their stage-zero tracked tree with no-follow directory
+descriptors, rechecks commit/tree/index and source inode facts before and after
+copying, and rejects untracked content, unresolved stages, gitlinks,
+assume-unchanged/skip-worktree or other unsupported index state, hard-linked
+regular files, special files, cross-device entries, portable path collisions, and
+unsafe symlinks. It copies only regular files and symlinks into a fresh `0700` tree,
+normalising regular-file permissions to owner-only while preserving Git's
+executable bit. Symlinks must resolve lexically through tracked files or
+directories without escaping or cycling. The output is rewalked and hashed into a
+host-path-free canonical content manifest before use.
 
 ### Network access
 
@@ -143,7 +190,8 @@ log bandwidth. The initial per-container ceiling is:
 | Swap | 0 additional bytes where supported | Prevent host swap exhaustion |
 | Processes | 256 PIDs | Container PID limit to constrain fork bombs |
 | Open files | 1,024 | `nofile` ulimit |
-| Writable storage | 10 GiB | Size-bounded ephemeral volume and build-cache quota |
+| Writable workspace tree | 10 GiB | Host-observed bind tree, including the initial export; future hard storage quota |
+| Writable `/tmp` and `/dev/shm` | Explicit recorded sizes | Separate memory-backed allocations charged to the container memory ceiling |
 | Captured stdout/stderr | 10 MiB per stream per command | Stream cap with explicit truncation marker |
 
 These are experiment defaults, not universal repository requirements. A task may
@@ -153,9 +201,22 @@ limits so concurrent containers cannot each consume the full machine. Kill and
 record a run that exceeds a hard limit; never report it as a test assertion
 failure.
 
+Docker applies CPU, memory/swap, PID, open-file, network, and timeout controls in
+the create request and rejects the container unless a subsequent inspect exactly
+matches the requested security and resource configuration. The persisted
+`writable_storage_bytes` field scopes only the complete bind-mounted workspace tree;
+the independently configured `/tmp` tmpfs and `/dev/shm` sizes are recorded
+separately and remain inside the container memory cgroup. Writable workspace size
+and Docker attach stdout/stderr are bounded by host polling/capture rather than
+instantaneous kernel quotas. A process can overshoot between observations, and the
+final observed size can exceed the configured ceiling before termination. These
+limitations are emitted on every local-Docker outcome. Daemon support for all
+requested resource features is not separately preflighted beyond checking the
+effective created-container configuration.
+
 ### Timeouts
 
-Use layered monotonic deadlines:
+The target lifecycle uses layered monotonic deadlines:
 
 - 10 minutes per individual command;
 - 20 minutes per test or mutation phase;
@@ -170,13 +231,37 @@ resource status. Environment builds have a separate bounded deadline and are not
 silently charged as patch-test time. Any changed limits are recorded in the
 experiment configuration.
 
+The implemented slice currently enforces the per-command monotonic attach
+deadline, terminates the bounded host client process group, and sends an explicit
+Docker `KILL` before inspecting state. It does not yet compose the 20-minute phase
+or 45-minute full-run deadlines, and it does not provide the target graceful
+container shutdown interval. Those missing outer deadlines are capability gaps,
+not permission to report a hung run as completed.
+
 ### Malicious tests
 
 Existing, candidate-modified, hidden, and generated tests have the same execution
 authority as arbitrary repository code and receive the same isolation. Test
 collection itself is unsafe and belongs in the sandbox. Candidate changes to tests,
-fixtures, configuration or test selection are detected before execution and
-reported as edit-integrity evidence; they are not trusted because the suite passes.
+fixtures, configuration, or test selection must be detected before execution and
+reported as edit-integrity evidence; they are not trusted because the suite
+passes. The current materialiser records deterministic changed-path and line
+statistics, but the dedicated test-integrity classifier/finding is not yet
+implemented.
+
+For the implemented pytest slice, PatchProof supplies exactly one reserved JUnit
+path inside the disposable workspace. The control plane creates an empty
+owner-only file, retains its directory and file inode identities, and accepts the
+result only after a bounded no-follow read proves that identity, size, mode, and
+timestamps remained stable. The parser accepts only bounded strict UTF-8 XML,
+rejects DTDs, entities, namespaces, unsupported structure, and inconsistent suite
+aggregates, and never treats human-oriented terminal prose as semantic test
+evidence. Missing or rejected XML produces unparsed/inconclusive evidence. This
+does not authenticate the writer. Repository code runs as the same UID and can
+write arbitrary bytes to the reserved inode; plugins, fixtures, hooks, and
+configuration can influence collection and the report. The check proves bounded
+path continuity, not pytest authorship, so this evidence cannot independently
+justify patch acceptance. An all-skipped report is inconclusive.
 
 Hidden tests are withheld from the patch-producing agent and verifier model and
 are injected read-only only for restricted evaluation. Candidate code runs in the
@@ -243,6 +328,54 @@ a run ineligible for security-sensitive evaluation. Image labels or container
 names are not security controls. Access to the Docker daemon is effectively
 root-equivalent on typical installations and remains in the trusted executor only.
 
+The implemented local client accepts only an explicit absolute trusted Docker
+executable, an owner-controlled control directory, a direct local Unix socket,
+and an empty explicit Docker configuration directory. It passes an environment
+containing only `DOCKER_HOST` and `DOCKER_CONFIG`, follows neither socket nor
+configuration symlinks, and revalidates the executable's inode, metadata, and exact
+content plus the directory, socket, and config inode identities before and after
+every CLI invocation.
+
+The current create profile uses `--pull=never`, a locally present named image
+pinned by SHA-256 digest, non-root host-matching UID/GID, read-only root,
+`network=none`, private PID/IPC/cgroup namespaces, `cap-drop=ALL`,
+`no-new-privileges`, zero additional swap, PID/CPU/memory/open-file limits, an init
+process, disabled healthcheck/restart/daemon logging/port publication, one
+private-propagation bind mount for the `.git`-free execution tree, one bounded
+`nosuid,nodev,noexec` `/tmp` tmpfs, and an explicit bounded `/dev/shm`. Images with
+declared volumes or a non-Linux OS are rejected. After creation, the executor
+inspects and compares image,
+ownership-token label, command/entrypoint, exact environment, mount set,
+HostConfig, healthcheck, and resource settings before starting the container.
+
+The executor assigns an unpredictable name and private ownership label, and in a
+`finally` path discovers cleanup candidates by that exact private name, removes
+only a container whose ID/name/image/label ownership is verified, then asks the
+daemon to confirm absence. A syntactically valid identifier printed by `docker
+create` is not cleanup authority: when it disagrees with the exact-name candidate,
+cleanup targets only the verified name candidate; when the name is absent but a
+create identifier was returned, absence remains unverified because the container
+could have been renamed. Primary command termination and cleanup reason/tri-state
+absence evidence are separate records. If start/attach may have been invoked but
+state inspection cannot prove whether the command started, start evidence remains
+unknown, the persisted result is a timed `sandbox_error`, and no exit code is
+invented. There is no
+startup or crash-recovery orphan-container reaper: loss of the control-plane
+process can leave a container behind. The implementation also relies on daemon
+defaults for controls such as seccomp, AppArmor/SELinux, rootless mode, and user-
+namespace remapping; it does not claim those host capabilities merely because
+container configuration verification passed.
+
+The original-test orchestrator removes an execution tree only when the Docker
+outcome proves that no owned container was required or that the owned container is
+absent. Any executor exception or unverified cleanup instead marks the lease
+unusable, renames it within the owner-only runtime root to an unpredictable
+quarantine, and retains manager ownership without unlinking inodes a surviving bind
+mount may still reference. Its typed in-process error retains the runtime-only lease
+needed to retry bounded removal after an independent container-absence decision;
+the lease and host path are not persisted. No automatic reaper currently supplies
+that absence decision.
+
 ### Generated-test execution
 
 Model output is untrusted code and may be malicious through prompt injection,
@@ -283,29 +416,45 @@ review before an external pilot.
 1. The trusted control plane validates task, commit, patch, command and path
    fields, then records their digests.
 2. Repository acquisition follows the curated HTTPS-only Git policy and populates
-   a read-only source cache without running repository hooks, filters or install
-   code.
+   a bare source store without running repository hooks, filters or install code.
+   Workspace Git commands treat that store as read-only, although the host user
+   can still write it.
 3. Phase 1 selects a trusted prebuilt environment image pinned by digest. A future
    isolated builder may replace this step only after its separate policy is
    accepted and implemented.
-4. A fresh workspace is copied from the verified base; the candidate patch is
-   applied and checked without executing repository code.
+4. Separate base and candidate control repositories are created from the verified
+   base; the candidate patch is checked and applied without executing repository
+   code. A no-follow exporter then creates one fresh `.git`-free tracked-content
+   tree per command.
 5. The executor starts a non-root, capability-dropped, no-network container with
-   immutable inputs and bounded writable storage.
-6. It runs one declared command under layered deadlines and streams size-limited
-   output to the trusted collector.
-7. The container is destroyed after the phase. Only allowlisted artefacts are
-   copied out through no-follow, size/type/path validation.
+   a disposable writable execution tree and bounded writable storage.
+6. The currently supported direct pytest command is instrumented with a fixed
+   JUnit destination, then run under its per-command monotonic deadline while
+   size-limited output is collected. Outer phase/run deadlines remain unimplemented.
+7. After the command, verified owned-container removal is attempted and daemon
+   absence is checked. Only the pre-reserved JUnit file is read through inode,
+   no-follow, size, and change validation in this slice.
 8. Results include limits, actual exit/timeout/resource state, image digest,
-   artefact digests and any unavailable host controls.
-9. Disposable workspaces and volumes are removed; approved artefacts follow the
-   retention policy. The base cache is never populated from a dirty workspace.
+   inspected image/container identity, retained and total stream bytes, artefact
+   digests, timing scope, and any unavailable host controls.
+9. Disposable workspaces are removed only when container absence is established;
+   otherwise they remain unusable under explicit quarantine ownership. Approved
+   artefacts follow the retention policy. The base cache is never populated from
+   a dirty workspace.
 
 Temporary directories use one unpredictable, owner-only directory per run under a
 dedicated PatchProof root. Paths are not shared between concurrent runs. Cleanup
-occurs after handles are closed and containers stopped; a startup janitor may
-remove abandoned directories only after verifying ownership and an expected marker
-file. Cleanup code must not recursively follow symlinks.
+occurs only after handles are closed and container absence is established; a
+future startup janitor may remove abandoned directories only after verifying
+ownership, identity, and container absence. Cleanup code must not recursively
+follow symlinks.
+
+Current directory cleanup is iterative, descriptor-relative, no-follow,
+same-device, root-ownership/inode-aware, and bounded by entry and depth limits. A
+partial acquisition is first renamed to an unpredictable quarantine when its
+identity can be proven. If identity verification, quarantine, entry/depth bounds,
+or removal fails, PatchProof may deliberately leave an unusable runtime directory
+or quarantine for operator review. A general startup janitor is not implemented.
 
 ## Network-dependent repositories
 
@@ -339,7 +488,31 @@ external publication or continued execution requires review.
 - Curated dependency builds still execute third-party code and can be affected by
   supply-chain compromise, registry drift or mutable upstream artefacts.
 - Resource accounting and termination can be imperfect across platforms,
-  especially Docker Desktop virtualisation.
+  especially Docker Desktop virtualisation; directory and output polling can
+  overshoot their configured limits.
+- Trusted host-tool cleanup is process-group scoped. Where `waitid(WNOWAIT)` is
+  unavailable, observing normal leader exit requires reaping it before the final
+  group signal, leaving a theoretical PID/PGID-reuse race if the group is already
+  empty. Descendants that deliberately create a new session also leave this
+  primitive's boundary; it therefore remains restricted to trusted tools.
+- The acquired bare store is writable by the host user even though the workspace
+  command policy treats it as read-only. Same-UID hostile host processes and
+  some TOCTOU races remain outside this boundary.
+- Docker cleanup covers the active invocation but has no crash orphan reaper, and
+  bounded filesystem cleanup can leave quarantined or unusable paths rather than
+  deleting an identity it can no longer prove.
+- The Docker daemon/runtime feature set is not fully preflighted. Passing an
+  effective-container configuration check is not proof of seccomp, LSM, rootless,
+  user-namespace, disk-quota, or kernel containment properties.
+- Production HTTPS acquisition has fake-runner coverage and real-Git integration
+  uses a test-only local provider. No production network acquisition or live
+  Docker execution result is claimed by the current test suite.
+- Structured pytest JUnit can be influenced by repository-controlled pytest
+  extensions and does not independently establish test integrity or patch
+  correctness.
+- Task command vectors are persisted verbatim. Validation rejects recognizable
+  inline credentials and secret-bearing options, but curated inputs still require
+  review because opaque secrets cannot be identified perfectly.
 - Static generated-code checks cannot establish safety.
 - Redaction cannot guarantee removal of unknown secrets or personal data.
 - No multi-tenant isolation, public untrusted-submission service, or formal

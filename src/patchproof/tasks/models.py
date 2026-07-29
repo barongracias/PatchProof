@@ -15,6 +15,10 @@ from urllib.parse import urlsplit
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from patchproof.artifacts import ArtifactReference
+from patchproof.sandbox.image_reference import (
+    ImageReferenceError,
+    validate_digest_pinned_image_reference,
+)
 
 CURRENT_SCHEMA_VERSION = "1"
 
@@ -29,6 +33,22 @@ _PYTHON_VERSION_PATTERN = re.compile(r"3\.12(?:\.\d+)?\Z")
 _WINDOWS_DRIVE_PATTERN = re.compile(r"[A-Za-z]:")
 _TASK_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*\Z")
 _MAX_TASK_ID_LENGTH = 255
+_SECRET_OPTION_PATTERN = re.compile(
+    r"(?:^|[=,\s])--(?:access[-_]?key|api[-_]?key|auth|authorization|credential|password|secret|token)"
+    r"(?:=|$)",
+    re.IGNORECASE,
+)
+_SECRET_ASSIGNMENT_PATTERN = re.compile(
+    r"(?:^|[=,\s?&#;])(?:[A-Z0-9_]*_)?"
+    r"(?:ACCESS_KEY|API_KEY|AUTHORIZATION|CREDENTIAL|PASSWORD|SECRET|TOKEN)=",
+    re.IGNORECASE,
+)
+_SECRET_HEADER_PATTERN = re.compile(
+    r"(?:^|[=,\s])(?:-H)?"
+    r"(?:proxy-authorization|authorization|x-api-key|api-key|x-auth-token)\s*:",
+    re.IGNORECASE,
+)
+_URL_START_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 
 
 def _validate_non_blank(value: str) -> str:
@@ -68,7 +88,9 @@ def _validate_utc_datetime(value: datetime) -> datetime:
 
 
 def _validate_repository_url(value: str) -> str:
-    if any(character.isspace() or ord(character) == 127 for character in value):
+    if any(
+        character.isspace() or ord(character) < 32 or ord(character) == 127 for character in value
+    ):
         raise ValueError("must not contain whitespace or control characters")
     if "\\" in value:
         raise ValueError("must use URL separators")
@@ -123,16 +145,10 @@ def _validate_logical_relative_path(value: str) -> str:
 
 
 def _validate_environment_image(value: str) -> str:
-    if any(character.isspace() or ord(character) < 32 for character in value):
-        raise ValueError("must not contain whitespace or control characters")
-    if "://" in value:
-        raise ValueError("must be an OCI image reference, not a URL")
-
-    reference, separator, digest = value.rpartition("@")
-    if not separator or not reference or "@" in reference:
-        raise ValueError("must include exactly one immutable digest separator '@'")
-    _validate_sha256_digest(digest)
-    return value
+    try:
+        return validate_digest_pinned_image_reference(value)
+    except ImageReferenceError as error:
+        raise ValueError(str(error)) from error
 
 
 def _validate_python_version(value: str) -> str:
@@ -205,7 +221,36 @@ class TestCommand(_TaskInputModel):
             raise ValueError("executable must not be blank")
         if any("\x00" in argument for argument in value):
             raise ValueError("arguments must not contain NUL bytes")
+        if any(
+            any(ord(character) < 32 or ord(character) == 127 for character in argument)
+            for argument in value
+        ):
+            raise ValueError("arguments must not contain control characters")
+        if any(_argument_may_embed_secret(argument) for argument in value):
+            raise ValueError(
+                "arguments must not embed credentials or secret-bearing options; "
+                "task manifests are persisted verbatim"
+            )
         return value
+
+
+def _argument_may_embed_secret(argument: str) -> bool:
+    if (
+        _SECRET_OPTION_PATTERN.search(argument) is not None
+        or _SECRET_ASSIGNMENT_PATTERN.search(argument) is not None
+        or _SECRET_HEADER_PATTERN.search(argument) is not None
+    ):
+        return True
+    for match in _URL_START_PATTERN.finditer(argument):
+        candidate = argument[match.start() :]
+        try:
+            parsed = urlsplit(candidate)
+            _ = parsed.port
+        except ValueError:
+            return True
+        if parsed.username is not None or parsed.password is not None:
+            return True
+    return False
 
 
 class RepositorySpec(_TaskInputModel):
