@@ -9,6 +9,7 @@ from typing import Annotated
 import typer
 
 from patchproof.cli.doctor import collect_doctor_checks
+from patchproof.cli.runs import run_app, safe_cli_error
 from patchproof.tasks.loader import ManifestLoadError, load_task_manifest
 
 app = typer.Typer(
@@ -21,6 +22,7 @@ task_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(task_app, name="task")
+app.add_typer(run_app, name="run")
 
 
 @app.callback()
@@ -90,10 +92,11 @@ def validate_task(
     try:
         loaded = load_task_manifest(manifest_path)
     except ManifestLoadError as error:
+        detail = safe_cli_error(error)
         if json_output:
-            typer.echo(json.dumps({"ok": False, "error": str(error)}, sort_keys=True))
+            typer.echo(json.dumps({"ok": False, "error": detail}, sort_keys=True))
         else:
-            typer.echo(f"INVALID: {error}", err=True)
+            typer.echo(f"INVALID: {detail}", err=True)
         raise typer.Exit(code=2) from error
 
     summary = {

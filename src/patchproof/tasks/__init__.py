@@ -1,5 +1,11 @@
 """Task manifests, repository specifications, and patch identities."""
 
+from patchproof.tasks.candidates import (
+    MAX_PATCH_BYTES,
+    CandidateIngestionError,
+    IngestedPatchCandidate,
+    ingest_patch_candidate,
+)
 from patchproof.tasks.loader import (
     LoadedTaskManifest,
     ManifestLoadError,
@@ -19,6 +25,9 @@ from patchproof.tasks.models import (
 
 __all__ = [
     "CURRENT_SCHEMA_VERSION",
+    "MAX_PATCH_BYTES",
+    "CandidateIngestionError",
+    "IngestedPatchCandidate",
     "IssueComment",
     "IssueSpec",
     "LoadedTaskManifest",
@@ -28,6 +37,7 @@ __all__ = [
     "SourceProvenance",
     "TaskManifest",
     "TestCommand",
+    "ingest_patch_candidate",
     "load_task_manifest",
     "parse_task_manifest",
 ]

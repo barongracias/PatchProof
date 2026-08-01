@@ -50,6 +50,7 @@ from patchproof.verification.execution_records import (
     derive_execution_input_hash,
     derive_test_definition_hash,
 )
+from patchproof.verification.failures import RepositoryAcquisitionFailureRecord
 from patchproof.verification.original_tests import (
     ORIGINAL_TEST_ENVIRONMENT,
     ExecutionWorkspaceDisposition,
@@ -106,6 +107,15 @@ class ValidatedAttemptGraph:
     exports: tuple[_ValidatedWorkspaceExport, ...]
     execution_ids: tuple[str, ...]
     test_result_ids: tuple[str, ...]
+    latest_evidence_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedRepositoryAcquisitionFailure:
+    """Strictly loaded failed-acquisition root and its referenced attempt."""
+
+    failure: RepositoryAcquisitionFailureRecord
+    attempt: RepositoryAcquisitionAttempt
     latest_evidence_at: datetime
 
 
@@ -221,6 +231,64 @@ class VerificationEvidenceGraphMixin:
                     "successful in-memory evidence differs from persisted child records"
                 )
         return batch, execution_ids, test_result_ids, latest_evidence_at
+
+    def _load_repository_acquisition_failure(
+        self,
+        stored: _StoredRun,
+        reference: ArtifactReference,
+    ) -> ValidatedRepositoryAcquisitionFailure:
+        running = stored.creation.verification_run
+        run_key = _identity_key(running.verification_run_id)
+        self._validate_reference_metadata(
+            reference,
+            producer="patchproof.verification-invocation@1",
+            logical_name=f"verification-runs/{run_key}/repository/acquisition-failure.json",
+            label="repository acquisition failure record",
+        )
+        failure = self._read_model(
+            reference,
+            RepositoryAcquisitionFailureRecord,
+            label="repository acquisition failure record",
+        )
+        self._validate_reference_metadata(
+            failure.acquisition_attempt_record,
+            producer="patchproof.verification-invocation@1",
+            logical_name=f"verification-runs/{run_key}/repository/acquisition-attempt.json",
+            label="failed repository acquisition attempt",
+        )
+        attempt = self._read_model(
+            failure.acquisition_attempt_record,
+            RepositoryAcquisitionAttempt,
+            label="failed repository acquisition attempt",
+        )
+        if (
+            failure.verification_run_id != running.verification_run_id
+            or failure.task_id != running.task_id
+            or failure.task_manifest_hash != running.task_manifest_hash
+            or failure.candidate_id != running.candidate_id
+            or failure.base_commit != running.base_commit
+            or failure.patch_hash != running.patch_hash
+        ):
+            raise VerificationRunStoreError(
+                "repository acquisition failure does not bind to the run"
+            )
+        if (
+            attempt.terminal_state != "failed"
+            or attempt.repository_spec_hash is None
+            or attempt.repository_spec_hash != failure.repository_spec_hash
+        ):
+            raise VerificationRunStoreError(
+                "repository acquisition failure does not bind its failed attempt"
+            )
+        if not (running.started_at <= attempt.started_at <= attempt.ended_at <= failure.created_at):
+            raise VerificationRunStoreError(
+                "repository acquisition failure timestamps are out of order"
+            )
+        return ValidatedRepositoryAcquisitionFailure(
+            failure=failure,
+            attempt=attempt,
+            latest_evidence_at=failure.created_at,
+        )
 
     def _load_batch_graph(
         self,
@@ -1048,4 +1116,8 @@ def _canonical_hostname(repository_url: str) -> str | None:
         return None
 
 
-__all__ = ["ValidatedAttemptGraph", "VerificationEvidenceGraphMixin"]
+__all__ = [
+    "ValidatedAttemptGraph",
+    "ValidatedRepositoryAcquisitionFailure",
+    "VerificationEvidenceGraphMixin",
+]

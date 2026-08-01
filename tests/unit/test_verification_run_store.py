@@ -99,6 +99,8 @@ from patchproof.verification.run_records import (
 )
 from patchproof.verification.run_store import (
     LocalVerificationRunStore,
+    RepositoryAcquisitionFailureRecord,
+    VerificationRunFailureKind,
     VerificationRunStoreError,
 )
 
@@ -241,6 +243,44 @@ def _put_json(
 
 def _run_key(creation: VerificationRunCreation) -> str:
     return hashlib.sha256(creation.verification_run.verification_run_id.encode("utf-8")).hexdigest()
+
+
+def _failed_acquisition_attempt(
+    *,
+    repository_spec_hash: str = "sha256:" + ("2" * 64),
+    started_at: datetime = NOW,
+    ended_at: datetime = NOW + timedelta(seconds=1),
+) -> RepositoryAcquisitionAttempt:
+    policy = RepositoryAcquisitionPolicyEvidence(
+        schema_version="1",
+        policy_version="git-acquisition-v1",
+        trusted_hosts=("github.com",),
+        max_object_count=10_000,
+        max_repository_bytes=64 * 1024 * 1024,
+        max_repository_entries=10_000,
+        max_repository_depth=64,
+        command_timeout_ms=30_000,
+        output_limit_bytes=64 * 1024,
+        git_executable_content_digest="sha256:" + ("3" * 64),
+    )
+    return RepositoryAcquisitionAttempt(
+        schema_version="1",
+        started_at=started_at,
+        ended_at=ended_at,
+        duration_ms=1_000,
+        repository_spec_hash=repository_spec_hash,
+        policy=policy,
+        policy_hash=canonical_model_digest(policy),
+        git_version=None,
+        terminal_state="failed",
+        terminal_stage="policy",
+        failure_kind="policy_rejected",
+        process_terminal_reason=None,
+        cleanup_disposition="not_created",
+        cleanup_failure_kind=None,
+        commands=(),
+        success_metadata_hash=None,
+    )
 
 
 def _execution_pair(
@@ -985,6 +1025,225 @@ def test_same_create_is_idempotent_but_conflicting_run_id_is_rejected(
         store.create(conflicting)
 
 
+def test_create_new_rejects_every_existing_start_without_changing_create(
+    tmp_path: Path,
+) -> None:
+    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    store = LocalVerificationRunStore(artifacts)
+    creation = _creation(artifacts)
+
+    created = store.create_new(creation)
+    assert store.create(creation) == created
+    with pytest.raises(VerificationRunStoreError, match="already has a durable start"):
+        store.create_new(creation)
+
+
+def test_lifecycle_failure_taxonomy_is_a_strict_superset_of_original_tests() -> None:
+    original_values = {item.value for item in OriginalTestRunFailureKind}
+    lifecycle_values = {item.value for item in VerificationRunFailureKind}
+
+    assert original_values < lifecycle_values
+    assert lifecycle_values - original_values == {
+        "repository_acquisition_failed",
+        "patch_application_failed",
+        "workspace_materialization_failed",
+        "unexpected_invocation_failure",
+    }
+
+
+def test_failed_acquisition_root_is_run_bound_durable_and_idempotent(
+    tmp_path: Path,
+) -> None:
+    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    store = LocalVerificationRunStore(artifacts)
+    creation = _creation(artifacts)
+    store.create_new(creation)
+    attempt = _failed_acquisition_attempt()
+    repository_spec_hash = attempt.repository_spec_hash
+    assert repository_spec_hash is not None
+
+    failure_reference = store.persist_acquisition_failure(
+        creation.verification_run.verification_run_id,
+        attempt=attempt,
+        repository_spec_hash=repository_spec_hash,
+        created_at=NOW + timedelta(seconds=2),
+    )
+    repeated_reference = store.persist_acquisition_failure(
+        creation.verification_run.verification_run_id,
+        attempt=attempt,
+        repository_spec_hash=repository_spec_hash,
+        created_at=NOW + timedelta(seconds=2),
+    )
+    failure = RepositoryAcquisitionFailureRecord.model_validate_json(
+        artifacts.read(failure_reference, max_bytes=failure_reference.byte_count),
+        strict=True,
+    )
+    finalized = store.finalize_failed(
+        creation.verification_run.verification_run_id,
+        failure_kind=VerificationRunFailureKind.REPOSITORY_ACQUISITION_FAILED,
+        evidence_index=failure_reference,
+        evidence_index_kind="repository_acquisition_failure",
+        ended_at=END,
+        execution_duration_ms=3_000,
+    )
+
+    expected_prefix = f"verification-runs/{_run_key(creation)}/repository"
+    assert repeated_reference == failure_reference
+    assert failure_reference.producer == "patchproof.verification-invocation@1"
+    assert failure_reference.logical_name == f"{expected_prefix}/acquisition-failure.json"
+    assert failure.acquisition_attempt_record.producer == ("patchproof.verification-invocation@1")
+    assert failure.acquisition_attempt_record.logical_name == (
+        f"{expected_prefix}/acquisition-attempt.json"
+    )
+    assert failure.repository_spec_hash == repository_spec_hash
+    assert finalized.current_run.failure_reason == "repository_acquisition_failed"
+    assert finalized.current_run.execution_ids == ()
+    assert finalized.current_run.test_result_ids == ()
+    assert finalized.artifact_manifest is not None
+    assert finalized.artifact_manifest.evidence_coverage == ("repository_acquisition_failure")
+    assert finalized.artifact_manifest.evidence_root is not None
+    assert finalized.artifact_manifest.evidence_root.record == failure_reference
+    assert (
+        LocalVerificationRunStore(LocalArtifactStore(tmp_path / "artifacts")).load(
+            creation.verification_run.verification_run_id
+        )
+        == finalized
+    )
+
+
+def test_acquisition_failure_persistence_rejects_spec_and_time_mismatches(
+    tmp_path: Path,
+) -> None:
+    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    store = LocalVerificationRunStore(artifacts)
+    creation = _creation(artifacts)
+    store.create_new(creation)
+    attempt = _failed_acquisition_attempt()
+
+    with pytest.raises(VerificationRunStoreError, match="repository specification"):
+        store.persist_acquisition_failure(
+            creation.verification_run.verification_run_id,
+            attempt=attempt,
+            repository_spec_hash="sha256:" + ("4" * 64),
+            created_at=NOW + timedelta(seconds=2),
+        )
+    with pytest.raises(ValueError, match="cannot precede"):
+        store.persist_acquisition_failure(
+            creation.verification_run.verification_run_id,
+            attempt=attempt,
+            repository_spec_hash=attempt.repository_spec_hash or "",
+            created_at=NOW + timedelta(milliseconds=500),
+        )
+    early_attempt = _failed_acquisition_attempt(
+        started_at=NOW - timedelta(seconds=2),
+        ended_at=NOW - timedelta(seconds=1),
+    )
+    with pytest.raises(VerificationRunStoreError, match="precedes the verification run"):
+        store.persist_acquisition_failure(
+            creation.verification_run.verification_run_id,
+            attempt=early_attempt,
+            repository_spec_hash=early_attempt.repository_spec_hash or "",
+            created_at=NOW,
+        )
+
+
+@pytest.mark.parametrize(
+    ("update", "error_match"),
+    [
+        ({"task_id": "different/task"}, "does not bind to the run"),
+        (
+            {"repository_spec_hash": "sha256:" + ("4" * 64)},
+            "does not bind its failed attempt",
+        ),
+        ({"created_at": NOW}, "timestamps are out of order"),
+    ],
+)
+def test_acquisition_failure_root_rejects_forged_binding_fields(
+    tmp_path: Path,
+    update: dict[str, object],
+    error_match: str,
+) -> None:
+    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    store = LocalVerificationRunStore(artifacts)
+    creation = _creation(artifacts)
+    store.create_new(creation)
+    attempt = _failed_acquisition_attempt()
+    failure_reference = store.persist_acquisition_failure(
+        creation.verification_run.verification_run_id,
+        attempt=attempt,
+        repository_spec_hash=attempt.repository_spec_hash or "",
+        created_at=NOW + timedelta(seconds=2),
+    )
+    failure = RepositoryAcquisitionFailureRecord.model_validate_json(
+        artifacts.read(failure_reference, max_bytes=failure_reference.byte_count),
+        strict=True,
+    )
+    forged = RepositoryAcquisitionFailureRecord.model_validate(
+        failure.model_copy(update=update).model_dump(mode="python", warnings=False)
+    )
+    forged_reference = _put_json(
+        artifacts,
+        canonical_json_bytes(forged),
+        f"verification-runs/{_run_key(creation)}/repository/acquisition-failure.json",
+        producer="patchproof.verification-invocation@1",
+    )
+
+    with pytest.raises(VerificationRunStoreError, match=error_match):
+        store.finalize_failed(
+            creation.verification_run.verification_run_id,
+            failure_kind=VerificationRunFailureKind.REPOSITORY_ACQUISITION_FAILED,
+            evidence_index=forged_reference,
+            evidence_index_kind="repository_acquisition_failure",
+            ended_at=END,
+            execution_duration_ms=3_000,
+        )
+
+
+def test_acquisition_failure_root_requires_exact_producer_and_outer_kind(
+    tmp_path: Path,
+) -> None:
+    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    store = LocalVerificationRunStore(artifacts)
+    creation = _creation(artifacts)
+    store.create_new(creation)
+    attempt = _failed_acquisition_attempt()
+    failure_reference = store.persist_acquisition_failure(
+        creation.verification_run.verification_run_id,
+        attempt=attempt,
+        repository_spec_hash=attempt.repository_spec_hash or "",
+        created_at=NOW + timedelta(seconds=2),
+    )
+    failure_bytes = artifacts.read(
+        failure_reference,
+        max_bytes=failure_reference.byte_count,
+    )
+    wrong_producer = _put_json(
+        artifacts,
+        failure_bytes,
+        failure_reference.logical_name,
+        producer="unit-fixture@1",
+    )
+
+    with pytest.raises(VerificationRunStoreError, match="unexpected producer"):
+        store.finalize_failed(
+            creation.verification_run.verification_run_id,
+            failure_kind=VerificationRunFailureKind.REPOSITORY_ACQUISITION_FAILED,
+            evidence_index=wrong_producer,
+            evidence_index_kind="repository_acquisition_failure",
+            ended_at=END,
+            execution_duration_ms=3_000,
+        )
+    with pytest.raises(VerificationRunStoreError, match="requires repository acquisition"):
+        store.finalize_failed(
+            creation.verification_run.verification_run_id,
+            failure_kind=VerificationRunFailureKind.UNEXPECTED_INVOCATION_FAILURE,
+            evidence_index=failure_reference,
+            evidence_index_kind="repository_acquisition_failure",
+            ended_at=END,
+            execution_duration_ms=3_000,
+        )
+
+
 def test_failed_finalization_without_index_is_durable_and_idempotent(
     tmp_path: Path,
 ) -> None:
@@ -1133,7 +1392,7 @@ def test_failed_cleanup_can_retain_a_complete_batch_root(tmp_path: Path) -> None
     assert finalized.artifact_manifest.evidence_coverage == "complete_original_test_batch"
     assert (
         finalized.artifact_manifest.failure_kind
-        is OriginalTestRunFailureKind.CONTROL_WORKSPACE_CLEANUP_FAILED
+        is VerificationRunFailureKind.CONTROL_WORKSPACE_CLEANUP_FAILED
     )
 
 

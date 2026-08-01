@@ -6,7 +6,13 @@ from pathlib import Path
 import pytest
 
 from patchproof.cli import doctor
-from patchproof.config import DEFAULT_ARTIFACT_DIR, ConfigurationError, Settings, load_settings
+from patchproof.config import (
+    DEFAULT_ARTIFACT_DIR,
+    ConfigurationError,
+    EnvironmentFileError,
+    Settings,
+    load_settings,
+)
 from patchproof.sandbox.process import (
     BoundedProcessLimits,
     BoundedProcessResult,
@@ -86,6 +92,72 @@ def test_settings_load_only_an_explicit_dotenv(tmp_path: Path) -> None:
     settings = load_settings(env_file=env_file)
 
     assert settings.artifact_dir == artifact_dir
+
+
+def test_settings_strictly_reject_malformed_explicit_dotenv(tmp_path: Path) -> None:
+    env_file = tmp_path / "malformed.env"
+    env_file.write_text(
+        "not valid ???\nPATCHPROOF_ARTIFACT_DIR='unterminated\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(
+        EnvironmentFileError,
+        match=r"invalid dotenv syntax at lines 1, 2$",
+    ):
+        load_settings(env_file=env_file)
+
+
+@pytest.mark.parametrize(
+    ("contents", "expected"),
+    [
+        (
+            "PATCHPROOF_ARTIFACT_DIR\n",
+            r"valueless assignment at line 1$",
+        ),
+        (
+            "patchproof_artifact_dir=/first\nPATCHPROOF_ARTIFACT_DIR=/second\n",
+            r"duplicate key at lines 1, 2$",
+        ),
+    ],
+)
+def test_settings_reject_ambiguous_explicit_dotenv_bindings(
+    tmp_path: Path,
+    contents: str,
+    expected: str,
+) -> None:
+    env_file = tmp_path / "ambiguous.env"
+    env_file.write_text(contents, encoding="utf-8")
+
+    with pytest.raises(EnvironmentFileError, match=expected):
+        load_settings(env_file=env_file)
+
+
+def test_settings_validation_error_omits_raw_inputs_and_framework_details(tmp_path: Path) -> None:
+    env_file = tmp_path / "trusted.env"
+    raw_value = "relative-private-store-name"
+    env_file.write_text(f"PATCHPROOF_ARTIFACT_DIR={raw_value}\n", encoding="utf-8")
+
+    with pytest.raises(ConfigurationError) as raised:
+        load_settings(env_file=env_file)
+
+    detail = str(raised.value)
+    assert detail.startswith("invalid settings: artifact_dir:")
+    assert "must be absolute" in detail
+    assert raw_value not in detail
+    assert "validation error" not in detail.casefold()
+    assert "pydantic.dev" not in detail
+
+
+def test_settings_reject_non_utf8_explicit_dotenv_without_leaking_source(tmp_path: Path) -> None:
+    env_file = tmp_path / "private-name.env"
+    env_file.write_bytes(b"PATCHPROOF_ARTIFACT_DIR=/tmp/\xff\n")
+
+    with pytest.raises(EnvironmentFileError) as raised:
+        load_settings(env_file=env_file)
+
+    assert str(raised.value) == "explicit environment file could not be read as UTF-8 text"
+    assert env_file.name not in str(raised.value)
 
 
 def test_settings_reject_unknown_reserved_environment(

@@ -24,7 +24,7 @@ The sequencing rules are:
 
 **Indicative cadence:** Weekend 1.
 
-**Implementation status (2026-07-29): In progress.** The current increment implements
+**Implementation status (2026-08-01): In progress.** The current increment implements
 strict version-1 task and execution records, duplicate-safe YAML/JSON loading,
 canonical task hashing, content-addressed owner-only local blob storage, and a
 `patchproof task validate` command. It now also implements bounded trusted-tool
@@ -48,9 +48,26 @@ caller-asserted clean source, image, policy, and tool-version identities. The
 runner strictly revalidates and rederives the bundle against its actual inputs.
 A bounded local run store now persists and reloads those exact preimages before
 execution and publishes one orderly completed or failed transition after validating
-the identity-bearing evidence graph when a durable root is present. Trusted
-source/tool collectors, provenance
-fields absent from injected services, process-crash recovery, stale-running repair,
+the identity-bearing evidence graph when a durable root is present.
+
+The newest bounded slice adds exact patch ingestion through a stable descriptor that requests
+`O_NOFOLLOW` where available and performs pre/post identity checks, versioned deterministic
+candidate identity, and canonical candidate evidence with content-derived logical names. The
+source-path argument is not automatically persisted, but caller-supplied `importer_version` is
+trusted persisted metadata and must remain free of paths and secrets. This ingestion validates
+bounded file/byte identity, while diff syntax and applicability remain later materialisation checks. A thin
+injected `VerificationInvocation` now creates only fresh run IDs, preflights the supported command
+set before acquisition, composes acquisition with `OriginalTestRunner`, and attempts one terminal
+publication for each explicitly classified orderly component outcome. Failed acquisition attempts
+and their cleanup disposition are persisted under
+a run-bound acquisition-failure wrapper instead of being lost or misclassified as input binding.
+Patch rejection, control-workspace materialisation, and unexpected application-boundary failures
+also have lifecycle-wide failure kinds. `patchproof run inspect` exposes a typed conservative
+seven-stage text/JSON projection; it labels unavailable child semantics, risk policy, and report
+state rather than inventing them.
+
+Trusted source/tool collectors, provenance fields absent from injected services, process-crash
+recovery, stale-running repair,
 shared-writer coordination, migration, retention, discovery indexing, and a
 complete transitive artefact inventory remain explicit Q-008 work.
 
@@ -63,8 +80,10 @@ fake-client coverage, while two real-daemon tests are opt-in and currently skip:
 approved digest-pinned fixture image is locally available and no image is pulled
 automatically. A clean-state repeatability run across production HTTPS acquisition,
 real Docker execution, and persisted paired evidence has therefore not been
-measured. The public end-to-end CLI, remaining live adversarial coverage, and the
-Phase 1 exit gate remain open; Phase 1 is not complete.
+measured. The public end-to-end execution CLI, exclusive store locking, outer phase/run deadlines
+and cancellation finalization, successful-acquisition retention/recovery ownership, host-path-free
+durable secondary-cleanup failure evidence, an authorised runtime retry/reaper owner, remaining live
+adversarial coverage, and the Phase 1 exit gate remain open; Phase 1 is not complete.
 
 The implemented controls have explicit residual limitations. Output and writable-
 tree ceilings are polling-based and can overshoot; Docker is not a complete hostile-

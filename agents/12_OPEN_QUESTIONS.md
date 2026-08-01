@@ -145,7 +145,9 @@ the first release.
 **Partial decision:** [ADR-015](13_DECISION_LOG.md#adr-015--canonical-task-input-identity-version-1)
 freezes the first task-input canonicalization and hashing algorithm.
 [ADR-022](13_DECISION_LOG.md#adr-022--bounded-local-verification-run-lifecycle-store)
-fixes a bounded known-run layout and one orderly terminal commit. Checkpointing,
+fixes a bounded known-run layout and one orderly terminal commit.
+[ADR-023](13_DECISION_LOG.md#adr-023--injected-invocation-before-public-execution-composition)
+adds the failed-acquisition root and its additive version-1 reader rule. Checkpointing,
 process-crash recovery, stale-running repair, retention operations, migrations,
 shared-writer concurrency, discovery, complete transitive inventories, and the need
 for a SQLite index remain unresolved.
@@ -163,12 +165,19 @@ are host-path-free and content-identified. ADR-022 fixes their bounded known-run
 anchor layout and orderly atomic publication protocol; checkpoint/recovery,
 retention/migration, broader inventory, and optional-index layouts remain open.
 
+ADR-023 adds a third evidence-root kind, `repository_acquisition_failure`, and a fourth evidence-
+coverage value when the no-root state is counted. Its `repository-acquisition-failure-v1` wrapper
+binds the failed attempt and cleanup disposition to run/task/candidate/base/patch and repository-spec
+identities. `create_new` rejects replay of an existing start. Neither change supplies a writer lock,
+roots the canonical task/candidate input records, or defines successful repository-store retention.
+
 ADR-021 adds canonical runner-owned configuration and verification-input preimages
 plus a factory that derives both hashes and rejects raw-run use at the
 `OriginalTestRunner` boundary. ADR-022 adds a separate local store that writes those
 records before execution, reloads them by a known run ID, validates the
 identity-bearing original-test evidence graph when a durable root is supplied,
-and publishes exactly one orderly completed or failed final anchor. The
+and publishes exactly one orderly completed or failed final anchor. ADR-023 extends that validation
+to the run-bound failed-acquisition graph and supplies conservative known-run inspection. The
 configuration still does not attest to
 policies hidden behind injected acquisition, workspace, cleanup, or Docker-control
 services when their records omit those facts. The store has no checkpoint,
@@ -179,7 +188,9 @@ therefore remains open.
 
 **Accepted boundary:** ADR-006 fixes local versioned files as canonical and permits
 only a rebuildable SQLite index; ADR-022 fixes the bounded start/final file schemas,
-layout, and atomic-write protocol. This question now covers extension schemas and
+layout, and atomic-write protocol; ADR-023 additively widens the version-1 root manifest with the
+failed-acquisition wrapper and specifies fail-closed older-reader behaviour. This question now
+covers extension schemas and
 layouts for checkpoint/recovery, retention/migration, complete inventories, and
 whether the optional index is needed.
 **Why it matters:** Storage affects reproducibility, append safety, schema
@@ -381,6 +392,43 @@ classified evidence for any unsupported daemon feature.
 
 **Decision deadline:** Before Phase 1 exits or any repository execution is presented
 as a measured end-to-end capability.
+
+## Q-018 — What controls unblock the public Phase 1 execution command?
+
+**Status:** Open
+
+**Why it matters:** The injected invocation service can connect already constructed policies and
+components, but a public `patchproof verify` command would become the authority for networking,
+host tools, Docker, storage coordination, cancellation, and runtime cleanup. A thin CLI cannot make
+missing policy or recovery semantics safe merely by selecting defaults.
+
+**Current default assumption:** Do not expose the execution command until a small versioned
+production profile supplies a canonical trusted-host allowlist and all acquisition/workspace/export/
+Docker/JUnit bounds; verifier-source and tool identities are observed by trusted collectors; the
+artefact root has an exclusive writer protocol; outer run/phase deadlines and signal cancellation
+have truthful terminal semantics; successful acquired stores have an explicit lease, retention,
+quarantine, and recovery owner; secondary cleanup failures have host-path-free durable evidence; and
+retained workspace/control handles remain runtime-only under an authorised reaper/retry owner. Keep
+`patchproof run inspect` read-only and
+keep `VerificationInvocation` injectable meanwhile. A developer-preview command, if introduced before
+the measured gate closes, must be explicit, non-root, risk-acknowledged, and must not be presented
+as hostile-code containment or a correctness verdict.
+
+**Current evidence:** Safe candidate ingestion, fresh-run rejection, pre-network command preflight,
+typed orderly finalization, failed-acquisition rooting, fail-after-publication reload, and
+conservative inspection have unit/adversarial coverage. There is no store lock, outer invocation
+deadline, cancellation finalizer, successful-acquisition cleanup lease, host-path-free durable
+secondary-cleanup failure record, authorised runtime cleanup owner, trusted source/tool collector,
+production HTTPS measurement, or approved live-Docker result.
+
+**Evidence needed:** Fault injection at every composition boundary and signal point; concurrent
+process tests; deadline tests that prove no live container/workspace deletion; acquisition-retention,
+interrupted-acquisition quarantine, host-path-free secondary-cleanup failure-evidence persistence,
+runtime-owner retry, and startup-recovery tests;
+reviewed default-policy identity; source/tool observation tests; and the
+production HTTPS/live-Docker repeatability evidence required by Q-017.
+
+**Decision deadline:** Before adding `patchproof verify` or describing Phase 1 as complete.
 
 ## Resolution template
 

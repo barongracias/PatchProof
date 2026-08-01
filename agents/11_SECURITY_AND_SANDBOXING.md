@@ -148,6 +148,20 @@ created with mode `0700` on POSIX, and must not be symlinks or traverse
 repository-controlled symlink components. Existing paths with unsafe ownership,
 type, or group/other permissions fail preflight rather than being followed.
 
+The implemented local candidate ingester accepts only one explicit regular file. It uses
+`lstat`, requests `O_NOFOLLOW` and `O_NONBLOCK` where the platform provides them,
+descriptor/path inode comparison, a one-byte bounded-read
+sentinel, and post-read size/time/identity checks. It preserves exact bytes without decoding or line
+ending normalization, derives all persisted logical names from content identity, and does not
+automatically store the local source-path argument. Caller-supplied `importer_version` remains
+trusted persisted provenance, so trusted callers must keep it free of paths and secrets. These
+filesystem checks prevent a CLI path from silently becoming a pipe, device, socket, symlink, or
+unbounded input; they are not a defence against a malicious concurrent process sharing the same
+host UID beyond the checked metadata window.
+
+These checks establish bounded file and byte identity; they do not parse unified-diff syntax or
+prove that the patch applies. Exact materialisation performs that later check.
+
 The implemented Git materialiser creates separate, standalone run-local base and
 candidate control repositories. Each has its own object/index state and a narrow
 alternates reference to the acquired object store. The Git client accepts only
@@ -402,6 +416,26 @@ needed to retry bounded removal after an independent container-absence decision;
 the lease and host path are not persisted. No automatic reaper currently supplies
 that absence decision.
 
+The injected `VerificationInvocation` establishes its durable start before acquisition and
+preflights every declared command before network access. It never sends a failed acquisition to the
+runner. Instead it persists the host-path-free failed attempt and cleanup disposition under a
+run-bound wrapper, then finalizes with `repository_acquisition_failed`. Original-test errors carry
+an explicit batch/attempt root kind, so the application layer does not infer evidence shape from
+failure prose. A finalizer exception is followed only by one strict reload for the exact intended
+terminal record; the opposite finalizer is never attempted. `KeyboardInterrupt`, process death, and
+a backward monotonic clock deliberately leave a truthful running start because cancellation/crash
+recovery is not implemented. If interruption occurs during acquisition, a partial destination may
+also remain without a terminal attempt, cleanup disposition, or run-bound root. Successful
+acquisition stores are retained by their external owner; the invocation service has no authority to
+recursively delete them.
+
+When cleanup fails while another component error is already being propagated,
+`VerificationInvocation` carries the typed secondary kind and any retained execution-workspace lease
+or `RetainedControlWorkspaces` release authority only on its runtime outcome or terminal exception.
+These objects can contain host paths and service capability and must not be serialized. Durable
+lifecycle state therefore still needs host-path-free secondary-cleanup failure evidence, while a
+public execution command needs an authorised runtime reaper/retry owner for the retained authority.
+
 ### Generated-test execution
 
 Model output is untrusted code and may be malicious through prompt injection,
@@ -432,7 +466,8 @@ distinguishes raw, sanitised and rendered forms and provides integrity checks.
 The implemented run-store manifest is narrower than that final requirement: it is
 an identity-bearing root graph, not a complete flat inventory. It revalidates the
 typed acquisition, materialisation, export, attempt/batch, execution, and test
-records reachable from its original-test root, while retention and a complete
+records reachable from its original-test root, plus a strictly failed acquisition attempt reachable
+from an acquisition-failure root, while retention and a complete
 transitive inventory remain unresolved in Q-008.
 
 The MVP default retention proposal is 30 days for raw logs/trajectories and 90 days
@@ -533,6 +568,11 @@ external publication or continued execution requires review.
 - Docker cleanup covers the active invocation but has no crash orphan reaper, and
   bounded filesystem cleanup can leave quarantined or unusable paths rather than
   deleting an identity it can no longer prove.
+- The application service has no outer run/phase deadline, cancellation finalizer, exclusive
+  cross-process store lock, successful-acquisition lease/release policy, host-path-free durable
+  evidence for secondary cleanup failures, or authorised runtime retry/reaper owner for retained
+  resources. It remains an injected internal boundary rather than a generally safe public execution
+  command.
 - The Docker daemon/runtime feature set is not fully preflighted. Passing an
   effective-container configuration check is not proof of seccomp, LSM, rootless,
   user-namespace, disk-quota, or kernel containment properties.

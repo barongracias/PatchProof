@@ -242,6 +242,19 @@ Never silently repair a malformed or conflicting patch.
 artefact. A newly normalised or repaired diff is a new candidate, not an in-place
 update.
 
+**Implemented local ingestion.** `ingest_patch_candidate` reads one explicit patch through a
+bounded regular-file descriptor, requests `O_NOFOLLOW` where available, and rejects type swaps,
+identity changes, concurrent mutation, and payloads above the 16 MiB verifier ceiling. It never
+decodes or normalises the bytes. The version-1 candidate ID hashes a canonical preimage containing
+task ID, task-manifest hash, base commit, exact patch hash, and `unified_diff` format and is encoded
+as `candidate-v1-<lowercase SHA-256 hex>`. The ingester does not automatically persist the supplied
+source-path argument, and both exact patch bytes and canonical candidate metadata are
+content-addressed. However, caller-supplied `importer_version` is trusted persisted provenance and
+must remain free of paths and secrets. The identity is deterministic, while the candidate-record
+digest can change when its recorded timestamp or importer version changes.
+Ingestion establishes file and byte identity only: it does not parse diff syntax or prove exact
+applicability. The candidate record is not yet independently rooted by the run start bundle.
+
 ## Workspace materialisation and export records
 
 **Purpose.** Separates trusted Git control state from the content tree that may be
@@ -424,9 +437,15 @@ discovery indexing, and a complete transitive artefact inventory remain part of
 Q-008; no current code should claim full harness repeatability from the
 runner-owned hash alone.
 
-**Human-facing projection.** Future renderers must derive `Inputs`, `Prepare`, `Baseline`,
-`Candidate`, `Verification`, `Assessment`, and `Report` stages from the run and
-its child records. Presentation status is limited to `waiting`, `running`,
+**Human-facing projection.** `RunSummaryProjection` derives `Inputs`, `Prepare`, `Baseline`,
+`Candidate`, `Verification`, `Assessment`, and `Report` from public durable lifecycle/root records;
+`patchproof run inspect` renders that shared model as concise text or one JSON object. Run-store
+loading structurally validates reachable child graphs first, but the projection does not expose or
+interpret their result semantics, so adverse, missing, and conflicting counts remain unknown and an
+executed stage does not claim its tests passed. Explicit run capability warnings have a separate
+count. Unimplemented policy/report fields remain null rather than being labelled `inconclusive`, and
+intentionally `not_run` stages are not converted into missing-evidence counts.
+Presentation status is limited to `waiting`, `running`,
 `complete`, `attention`, `stopped`, or `not_run`. It is not stored as a replacement
 for the authoritative lifecycle states, and `complete` must never be interpreted
 as patch correctness.
@@ -624,6 +643,13 @@ it does not provide checkpoint discovery or a crash-recovery protocol. Batch
 presence alone does not mean the tests passed or that the verification run is
 terminal.
 
+`OriginalTestRunError`, `VerificationInvocationOutcome`, and invocation terminal errors can carry a
+retained `ExecutionWorkspace` lease or `RetainedControlWorkspaces` release authority, plus a typed
+secondary cleanup kind. These objects are runtime-only and may contain host paths or service
+references; no durable schema accepts them. Run finalization does not persist the secondary kind or
+either handle. A public composition still needs host-path-free durable secondary-cleanup failure
+evidence and an authorised runtime retry/reaper owner.
+
 ## Durable verification-run store records
 
 **Purpose.** `VerificationRunStartRecord`, `VerificationRunArtifactManifest`, and
@@ -632,11 +658,24 @@ without coupling persistence to `OriginalTestRunner`.
 
 `start.json` is the discovery anchor for the exact canonical
 `OriginalTestHarnessConfiguration`, `VerificationInputIdentity`, and running
-`VerificationRun` records. `final.json`, when present, binds that start-anchor
+`VerificationRun` records. `create_new` rejects any pre-existing durable start under the selected
+invocation ID; this prevents replay but is not a shared-writer lock. `final.json`, when present,
+binds that start-anchor
 hash to one root manifest and one terminal run record. The manifest repeats the
-run/task/candidate/base/patch identity, lists the three construction references,
-records a complete batch, partial attempt, or absence of a durable evidence root,
-and carries the exact execution/test IDs exposed by the terminal run.
+run/task/candidate/base/patch identity, lists the three construction references, and uses root kinds
+`original_test_batch`, `original_test_attempt`, or `repository_acquisition_failure`. Its
+corresponding coverage values are `complete_original_test_batch`,
+`partial_original_test_attempt`, `repository_acquisition_failure`, and
+`no_durable_original_test_index`; it carries the exact execution/test IDs exposed by the terminal
+run.
+
+ADR-023 intentionally widens `verification-run-artifact-roots-v1` with the acquisition-failure
+root and lifecycle-wide failure strings rather than rewriting existing records. New readers remain
+compatible with existing version-1 manifests; an older strict reader fails closed when it encounters
+the new literal. This additive rule does not authorize silent coercion or migration of stored data.
+The new `VerificationRunFailureKind` literals are `repository_acquisition_failed`,
+`patch_application_failed`, `workspace_materialization_failed`, and
+`unexpected_invocation_failure`; legacy original-test literals retain their persisted spellings.
 
 Reload uses bounded duplicate-key-safe canonical JSON, content digest and byte
 count checks, strict model revalidation, and cross-record binding. For indexed
@@ -644,6 +683,12 @@ original-test evidence it validates the identity-bearing graph: acquisition
 attempt/metadata, materialisation, export metadata/content manifests,
 attempt/batch indexes, and paired execution/test records. The root manifest is
 not a complete flat inventory of all transitively referenced raw bytes.
+For acquisition failure, a `RepositoryAcquisitionFailureRecord` with `schema_version` equal to `1`,
+`record_version` equal to `repository-acquisition-failure-v1`, and `canonicalization_version` equal
+to `canonical-json-v1` binds one strictly failed
+`RepositoryAcquisitionAttempt` to the verification-run, task, candidate, base, patch, and
+repository-spec identities. Reload also validates the invocation producer/logical names, timestamp
+order, cleanup disposition carried by the attempt, and absence of success metadata.
 The start bundle records task and candidate identities/hashes rather than rooting
 canonical task-manifest and candidate records of its own, so it is not yet a
 self-contained reproducibility bundle.
@@ -653,14 +698,16 @@ malicious process with the same host UID.
 One final anchor represents one orderly `running -> completed|failed` transition.
 `completed` means the bounded workflow finished, including when candidate tests
 failed; it is not a correctness verdict. A failed transition records a typed
-lifecycle/infrastructure failure and may reference a complete batch, a partial
-attempt, or no durable original-test index.
+lifecycle/infrastructure failure and may reference a complete batch, a partial attempt, a failed
+repository acquisition, or no durable original-test index. `VerificationRunFailureKind` covers both
+pre-run acquisition/patch/materialisation failures and the existing original-test infrastructure
+failures; legacy original-test enum values normalise without changing persisted strings.
 
 **Deferred semantics.** The store loads only a known run ID and assumes one active
 control-plane process per artefact root. It does not implement checkpoints,
 process-crash resume/recovery, stale-running repair, concurrent-writer locking,
-migrations, retention/garbage collection, discovery indexing, full orchestration,
-or a complete transitive artefact inventory. A crash before final-anchor
+migrations, retention/garbage collection, discovery indexing, production composition, or a
+complete transitive artefact inventory. A crash before final-anchor
 publication, after start publication has returned, leaves the durable start record
 in `running`.
 

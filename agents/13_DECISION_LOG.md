@@ -676,8 +676,9 @@ the distinction between a workflow finishing and a patch being correct.
 the unhashed ID remains inside each anchor. Anchors are owner-only, bounded,
 canonical duplicate-key-safe JSON and use no-follow reads, fsync, and atomic
 no-replace publication. Child records remain in the existing content-addressed
-blob store. The root manifest classifies evidence as a complete batch, partial
-attempt, or no durable original-test index and exposes exact execution/test IDs.
+blob store. The original root manifest classified evidence as a complete batch, partial attempt, or
+no durable original-test index and exposed exact execution/test IDs; ADR-023 adds a run-bound failed-
+acquisition root without changing those existing meanings.
 It is an identity-bearing root graph, not a complete flat inventory of every raw
 transitive artefact. Its start records identify the task and candidate by hash but
 do not independently root their canonical records, so this slice is not a
@@ -691,7 +692,7 @@ against a malicious same-UID host process. Once start publication has returned, 
 later crash before `final.json` leaves a durable running record. Checkpoints,
 crash resume/recovery, stale-running repair,
 shared-writer locking, migrations, retention/garbage collection, discovery
-indexes, full orchestration, and a complete transitive artefact inventory remain
+indexes, production composition, and a complete transitive artefact inventory remain
 open in Q-008. A process interruption during the no-replace hard-link publication
 window can leave an extra pending link, causing later reads to fail closed until
 an operator establishes safe recovery. Phase 1 remains in progress.
@@ -699,6 +700,77 @@ an operator establishes safe recovery. Phase 1 remains in progress.
 **Conditions for revisiting:** Measured crash/restart or concurrent-run needs
 justify a transition ledger or locking protocol; migration/retention requirements
 need a richer manifest; or a query workload justifies a rebuildable SQLite index.
+
+## ADR-023 — Injected invocation before public execution composition
+
+**Decision:** Add a thin `VerificationInvocation` application service over injected run-store,
+acquisition, original-test, destination, and clock boundaries. It must create a fresh durable start,
+preflight the supported command set before network access, route successful acquisition to the
+runner, and attempt no more than one terminal publication for each classified orderly outcome.
+Persist a failed acquisition through a run-bound `RepositoryAcquisitionFailureRecord` and
+lifecycle-wide failure taxonomy. Add safe exact
+patch ingestion and conservative known-run inspection now, but defer the public execution/`verify`
+command until Q-018's policy, locking, deadline/cancellation, provenance, and runtime-ownership gates
+are implemented.
+
+**Status:** Accepted
+
+**Date:** 2026-08-01
+
+**Context:** The acquisition, workspace, Docker, original-test, and lifecycle-store components were
+individually callable, but a failed acquisition stopped before the runner persisted its attempt and
+could only be finalized without a root or under an inaccurate original-test failure. Candidate patch
+files also had no safe public ingestion boundary. Composing all production defaults directly in the
+CLI would additionally have hidden unresolved trusted-host, source/tool identity, writer concurrency,
+outer deadline, cancellation, acquired-store retention, and crash-recovery choices.
+
+**Rationale:** The injected application service makes terminal-path ordering and evidence ownership
+testable without granting a CLI new host/network authority. A wrapper is needed around a failed
+`RepositoryAcquisitionAttempt` because the attempt alone does not bind run/candidate/patch identity.
+An explicit root kind lets reload validate producer, logical name, identity, timestamp, repository
+specification, and failed terminal state. `create_new` rejects accidental replay while resume is
+undefined. Keeping composition out of the service preserves narrow replaceable boundaries and makes
+the remaining public-release blockers visible.
+
+The existing `verification-run-artifact-roots-v1` manifest is additively widened with root kind and
+coverage value `repository_acquisition_failure`; the other root kinds remain `original_test_batch`
+and `original_test_attempt`, and the no-root coverage remains `no_durable_original_test_index`.
+New readers accept existing version-1 records, while older strict readers fail closed on the new
+literal. The wrapper has `record_version` `repository-acquisition-failure-v1`.
+
+**Consequences:** Exact patch ingestion requests `O_NOFOLLOW` where available, combines it with
+pre/post descriptor/path identity checks, preserves raw bytes, derives a versioned content identity,
+and does not automatically persist the supplied source-path argument. Caller-supplied
+`importer_version` is trusted persisted metadata and must remain free of paths and secrets. Ingestion
+validates filesystem/byte identity but leaves diff syntax and applicability to exact materialisation.
+Orderly acquisition, patch, workspace, runner,
+and unexpected classified `Exception` paths have distinct lifecycle failure kinds. Original-test
+errors carry their evidence root kind explicitly. If terminal
+publication raises, invocation reloads once for the exact intended result and never calls the
+opposite finalizer. `KeyboardInterrupt`, process death, or a backwards monotonic clock may leave a
+truthful running start; interruption during acquisition may additionally leave an unrooted partial
+destination without terminal cleanup evidence. Crash/cancellation recovery remains deferred. A
+successful acquired object store remains owned externally and is not deleted by invocation.
+Invocation preserves a secondary cleanup kind and any retained execution-workspace or
+`RetainedControlWorkspaces` cleanup authority only as runtime context on outcomes or terminal
+exceptions. Those handles can carry host paths and service capability and are not persisted;
+host-path-free durable cleanup-failure evidence and authorised retry/reaper ownership remain
+public-composition blockers.
+
+`RunSummaryProjection` and `patchproof run inspect` expose exactly seven navigation stages and honest
+missing/unknown state from public lifecycle/root metadata. Store loading structurally validates
+reachable child graphs, but the projection does not expose or interpret child-result semantics,
+manufacture a risk outcome/report, or equate workflow completion with patch correctness. Adverse,
+missing, and conflicting counts remain unknown until a public typed child-result query exists;
+explicit capability warnings are counted separately.
+The start bundle still does not root canonical task/candidate records. One active writer remains the
+supported store model, and no production HTTPS or live-Docker result follows from injected unit tests.
+Phase 1 and the public execution command therefore remain open.
+
+**Conditions for revisiting:** Q-018's production profile and runtime ownership are implemented;
+crash/cancellation evidence requires a transition ledger; child-evidence inspection gains a public
+typed query surface; or measured pilot use shows that the conservative projection hides material
+state.
 
 ## ADR template
 

@@ -10,12 +10,22 @@ verification report with a calibrated patch-risk assessment.
 > acquisition, isolated exact patch application, tracked-content execution export, constrained
 > local-Docker orchestration, bounded pytest JUnit parsing, and a typed baseline/candidate evidence
 > path are implemented. Canonical run construction records can also be durably created, reloaded,
-> and committed once to an orderly completed or failed state through a local known-run store. The
+> and committed once to an orderly completed or failed state through a local known-run store. Exact
+> local patch ingestion creates deterministic candidate identities and canonical records without
+> automatically persisting the supplied source-path argument. Caller-supplied `importer_version` is
+> trusted persisted metadata and must remain free of paths and secrets. An injected invocation
+> service now connects durable start, acquisition, original tests, and
+> orderly finalisation. A run-bound acquisition-failure wrapper roots failed attempts, while
+> `patchproof run inspect` renders a conservative seven-stage lifecycle summary. The
 > production acquisition path is covered with a fake Git runner, real-Git
 > workspace integration uses a test-only local provider, and Docker lifecycle tests use an
 > adversarial fake client. The opt-in live-Docker tests have not run because no approved
 > digest-pinned fixture image is locally available, so Phase 1 and its repeatability/adversarial gate
-> remain open. Agent integrations, broader verification modules, risk scoring, reporting, and
+> remain open. The production execution composition and public `verify` command are not exposed:
+> reviewed policy/settings, trusted source/tool collection, writer locking, outer deadlines and
+> cancellation, runtime retention/recovery, host-path-free durable secondary-cleanup failure
+> evidence, and an authorised runtime retry/reaper owner remain incomplete. Agent integrations,
+> broader verification modules, risk scoring, reporting, and
 > benchmark evaluation are not implemented. **No benchmark results exist yet.** This repository
 > makes no performance or correctness claims.
 
@@ -29,15 +39,22 @@ verification report with a calibrated patch-risk assessment.
 6. **Assessment.** Aggregate available findings under a versioned policy that may abstain.
 7. **Report.** Render a concise static summary with opt-in links to detailed evidence.
 
-The current internal vertical slice can acquire and materialise a pinned base, apply exact candidate
-patch bytes, export a fresh `.git`-free tracked tree for each declared pytest command, and record
+The current internal vertical slice can safely ingest exact local patch bytes, acquire and
+materialise a pinned base, apply the exact candidate patch, export a fresh `.git`-free tracked tree
+for each declared pytest command, and record
 baseline/candidate Docker and JUnit evidence. It can persist the canonical start bundle before
-execution and one orderly terminal record afterward, validating the identity-bearing evidence graph
-when a batch or partial-attempt root is present. It does not yet resume after a process crash, repair
+execution and one orderly terminal record afterward. Its injected invocation service validates
+commands before acquisition, roots failed acquisition attempts, preserves typed patch/workspace/
+runner failures, and validates the identity-bearing evidence graph when a batch, partial-attempt, or
+acquisition-failure root is present. It does not yet resume after a process crash, repair
 stale running records, coordinate shared writers, or provide a complete transitive artefact
-inventory. There is not yet a public end-to-end CLI for that path, and no live Docker execution has
-been measured in the current repository state. The implementation does not decide whether a patch
-is correct.
+inventory. There is not yet a public end-to-end execution CLI for that path, and no live Docker
+execution has been measured in the current repository state. The implementation does not decide
+whether a patch is correct.
+
+Local ingestion establishes the filesystem identity and bounded exact bytes of the submitted file;
+it does not parse unified-diff syntax or prove applicability. Exact materialisation performs that
+later validation without repairing the patch.
 
 ## Scope and non-goals
 
@@ -87,7 +104,17 @@ code boundary; use trusted fixtures until the documented Phase 1 adversarial gat
 uv sync --extra dev
 uv run patchproof doctor
 uv run patchproof task validate path/to/task.yaml
+uv run patchproof run inspect VERIFICATION_RUN_ID
 ```
+
+`run inspect` is intentionally summary-first: store loading structurally validates the reachable
+evidence graph, but the projection does not expose or interpret child-result semantics. It shows the
+seven stages, clearly marks later verification/assessment/report work as `not_run`, and leaves
+child-result adverse, missing, and conflicting counts unknown rather than inventing a verdict.
+Capability limitations are counted only from explicit run warnings. Add `--json` for one typed
+summary object. Failures use a stable one-line error envelope with exactly `ok` (`false`),
+`error_code`, and `error`; the error-code literals `run_not_found`, `invalid_request`, and
+`inspection_failed` map to exit statuses `1`, `2`, and `3` respectively.
 
 Configuration uses `PATCHPROOF_`-prefixed environment variables. PatchProof never auto-loads a
 working-directory `.env`, because the current directory may be an untrusted task checkout. To use a

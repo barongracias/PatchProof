@@ -9,13 +9,23 @@ inputs and local artefact primitives are implemented alongside curated public-HT
 isolated exact patch application, deterministic tracked-entry export into fresh `.git`-free trees,
 constrained local-Docker lifecycle orchestration, bounded pytest JUnit parsing, and a typed retained
 baseline/candidate evidence path. A bounded local store now persists and reloads canonical run
-construction records and one orderly completed or failed transition for a known run ID. It does not
+construction records and one orderly completed or failed transition for a known run ID. Safe local
+patch ingestion derives a versioned candidate identity and canonical candidate record from exact
+bytes, and an injected application service composes fresh durable starts with acquisition and
+original tests. Orderly acquisition failures now retain a run-bound acquisition-failure
+wrapper/root. A read-only `patchproof run inspect` command
+projects durable state into the seven presentation stages while explicitly leaving child-result
+semantics, policy outcome, and report unavailable. It does not
 provide checkpoints, process-crash recovery, shared-writer coordination, discovery indexes,
 migrations, retention, or a complete transitive artefact inventory. Phase 1 is still in progress:
 production HTTPS acquisition has only
 fake-runner coverage, actual-Git integration uses a test-only local provider, no approved pinned local
 image has been available for the opt-in live-Docker tests, and the repeatability/adversarial exit gate
-and public end-to-end CLI remain open. Documents may describe later planned capabilities; current
+and public end-to-end execution CLI remain open. Reviewed production composition, trusted
+source/tool collection, writer locking, outer deadlines/cancellation, successful-acquisition
+retention/recovery, host-path-free durable evidence for secondary cleanup failures, and an
+authorised runtime retry/reaper owner also remain open. Documents may describe later planned
+capabilities; current
 behaviour must be established from code and measured tests. No benchmark performance, reliability,
 latency, or cost result may be claimed until it is measured and traceable to experiment artefacts.
 
@@ -44,7 +54,8 @@ The workflow must not silently treat setup failure, invalid generated tests, or 
 
 ### Progressive-disclosure presentation
 
-The planned CLI and static report must present the workflow as seven human-facing stages:
+The implemented run-inspection projection and future execution CLI/static report present the
+workflow as seven human-facing stages:
 **Inputs**, **Prepare**, **Baseline**, **Candidate**, **Verification**,
 **Assessment**, and **Report**. These are a navigation aid over the underlying
 records, not new lifecycle states. Each stage displays one of `waiting`,
@@ -61,9 +72,13 @@ Information is revealed in four levels:
 4. appendices or raw artefacts containing commands, logs, hashes, traces, and full
    provenance.
 
-The presence and count of material adverse, missing, or conflicting evidence are
-always visible in the summary; brevity must not hide them. Detailed logs,
-configuration, hashes, and trace events are opt-in rather than default CLI output.
+The current known-run projection cannot establish child-result adverse, missing, or conflicting
+counts and therefore exposes all three as `unknown`; intentionally `not_run` later stages are not
+miscounted as missing evidence. It separately counts explicit run capability warnings. A future
+complete execution/report summary must expose the
+presence and count of material adverse, missing, or conflicting evidence rather than hiding it for
+brevity. Detailed logs, configuration, hashes, and trace events are opt-in rather than default CLI
+output.
 Markdown will be the first report surface. Any later static HTML must be an offline,
 renderer-only view of the same canonical report, requires no JavaScript, uses
 semantic navigation, and never relies on colour alone. A bespoke dynamic frontend

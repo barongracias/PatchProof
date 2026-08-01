@@ -1,8 +1,8 @@
 """Durable local start and terminal records for Phase 1 verification runs.
 
-This module deliberately does not own execution.  A caller creates a durable run,
-invokes :class:`~patchproof.verification.original_tests.OriginalTestRunner`, and
-then records one orderly completed or failed transition.  Incremental checkpoints,
+This module deliberately does not own execution. A caller or the injected invocation service
+creates a durable run, invokes the bounded execution path, and then records one orderly completed
+or failed transition. Incremental checkpoints,
 process-crash recovery, resume, migration, retention, and multi-process coordination
 remain outside this bounded store.
 """
@@ -19,6 +19,7 @@ from typing import Final, Literal, Self
 from pydantic import BaseModel, ValidationError, field_validator, model_validator
 
 from patchproof.artifacts import ArtifactReference, LocalArtifactStore
+from patchproof.sandbox.git import RepositoryAcquisitionAttempt
 from patchproof.sandbox.models import (
     GitObjectId,
     NonEmptyString,
@@ -32,7 +33,15 @@ from patchproof.sandbox.models import (
 from patchproof.serialization import canonical_json_bytes, canonical_model_digest
 from patchproof.verification._run_anchor import VerificationRunAnchorMixin
 from patchproof.verification._run_evidence import VerificationEvidenceGraphMixin
-from patchproof.verification._run_store_errors import VerificationRunStoreError
+from patchproof.verification._run_store_errors import (
+    VerificationRunNotFoundError,
+    VerificationRunStoreError,
+)
+from patchproof.verification.failures import (
+    RepositoryAcquisitionFailureRecord,
+    VerificationRunFailureKind,
+    normalize_verification_run_failure_kind,
+)
 from patchproof.verification.original_tests import (
     OriginalTestRunFailureKind,
     PairedOriginalTestEvidence,
@@ -45,6 +54,7 @@ from patchproof.verification.run_records import (
 )
 
 _PRODUCER = "patchproof.verification-run-store@1"
+_INVOCATION_PRODUCER = "patchproof.verification-invocation@1"
 _STORE_RECORD_VERSION: Final[Literal["verification-run-store-v1"]] = "verification-run-store-v1"
 _MANIFEST_VERSION: Final[Literal["verification-run-artifact-roots-v1"]] = (
     "verification-run-artifact-roots-v1"
@@ -53,10 +63,15 @@ _CANONICALIZATION_VERSION: Final[Literal["canonical-json-v1"]] = "canonical-json
 _MAX_JSON_RECORD_BYTES = 16 * 1024 * 1024
 _MAX_RUN_ID_LENGTH = 255
 
-EvidenceRootKind = Literal["original_test_batch", "original_test_attempt"]
+EvidenceRootKind = Literal[
+    "original_test_batch",
+    "original_test_attempt",
+    "repository_acquisition_failure",
+]
 EvidenceCoverage = Literal[
     "complete_original_test_batch",
     "partial_original_test_attempt",
+    "repository_acquisition_failure",
     "no_durable_original_test_index",
 ]
 
@@ -80,7 +95,7 @@ class VerificationRunStartRecord(PersistedModel):
 
 
 class VerificationRunEvidenceRoot(PersistedModel):
-    """One durable original-test index from which child evidence is reachable."""
+    """One durable execution/acquisition index from which child evidence is reachable."""
 
     kind: EvidenceRootKind
     record: ArtifactReference
@@ -90,7 +105,7 @@ class VerificationRunArtifactManifest(PersistedModel):
     """Bounded root manifest for one orderly Phase 1 finalization.
 
     This is intentionally a root index, not a complete flat inventory.  The
-    original-test batch or attempt record retains the transitive references.
+    original-test batch/attempt or acquisition-failure record retains transitive references.
     """
 
     schema_version: SchemaVersion
@@ -108,7 +123,7 @@ class VerificationRunArtifactManifest(PersistedModel):
     construction_records: tuple[ArtifactReference, ArtifactReference, ArtifactReference]
     execution_ids: tuple[NonEmptyString, ...]
     test_result_ids: tuple[NonEmptyString, ...]
-    failure_kind: OriginalTestRunFailureKind | None = None
+    failure_kind: VerificationRunFailureKind | None = None
 
     @field_validator("verification_run_id")
     @classmethod
@@ -133,8 +148,20 @@ class VerificationRunArtifactManifest(PersistedModel):
             and self.evidence_root.kind != "original_test_attempt"
         ):
             raise ValueError("partial original-test evidence requires an attempt root")
+        elif (
+            self.evidence_coverage == "repository_acquisition_failure"
+            and self.evidence_root.kind != "repository_acquisition_failure"
+        ):
+            raise ValueError("repository-acquisition evidence requires its failure root")
         if self.failure_kind is None and self.evidence_coverage != "complete_original_test_batch":
             raise ValueError("non-complete evidence requires a failure kind")
+        if (
+            self.evidence_coverage == "repository_acquisition_failure"
+            and self.failure_kind is not VerificationRunFailureKind.REPOSITORY_ACQUISITION_FAILED
+        ):
+            raise ValueError(
+                "repository-acquisition evidence requires repository acquisition failure"
+            )
         if len(self.execution_ids) != len(set(self.execution_ids)):
             raise ValueError("manifest execution IDs must be unique")
         if len(self.test_result_ids) != len(set(self.test_result_ids)):
@@ -208,6 +235,21 @@ class LocalVerificationRunStore(
     def create(self, creation: VerificationRunCreation) -> StoredVerificationRun:
         """Durably publish the canonical construction records and start anchor."""
 
+        return self._create(creation, require_absent=False)
+
+    def create_new(self, creation: VerificationRunCreation) -> StoredVerificationRun:
+        """Create a fresh run, rejecting every pre-existing lifecycle anchor."""
+
+        return self._create(creation, require_absent=True)
+
+    def _create(
+        self,
+        creation: VerificationRunCreation,
+        *,
+        require_absent: bool,
+    ) -> StoredVerificationRun:
+        """Publish one validated start bundle under the selected replay policy."""
+
         canonical_creation = _revalidate_creation(creation)
         run = canonical_creation.verification_run
         _validate_run_id(run.verification_run_id)
@@ -216,6 +258,10 @@ class LocalVerificationRunStore(
 
         existing = self._try_load(run.verification_run_id)
         if existing is not None:
+            if require_absent:
+                raise VerificationRunStoreError(
+                    "verification run ID already has a durable start record"
+                )
             if existing.creation == canonical_creation:
                 return existing
             raise VerificationRunStoreError(
@@ -253,8 +299,93 @@ class LocalVerificationRunStore(
         _validate_run_id(verification_run_id)
         loaded = self._try_load(verification_run_id)
         if loaded is None:
-            raise VerificationRunStoreError("verification run does not have a durable start record")
+            raise VerificationRunNotFoundError(
+                "verification run does not have a durable start record"
+            )
         return loaded
+
+    def persist_acquisition_failure(
+        self,
+        verification_run_id: str,
+        *,
+        attempt: RepositoryAcquisitionAttempt,
+        repository_spec_hash: str,
+        created_at: datetime,
+    ) -> ArtifactReference:
+        """Persist and validate a run-bound failed repository-acquisition root.
+
+        The immutable attempt is published before its wrapper.  A process failure
+        between those writes can leave only an unreachable content-addressed blob;
+        lifecycle discovery remains controlled by the later final anchor.
+        """
+
+        if not isinstance(attempt, RepositoryAcquisitionAttempt):
+            raise TypeError("attempt must be a RepositoryAcquisitionAttempt")
+        try:
+            canonical_attempt = RepositoryAcquisitionAttempt.model_validate(
+                attempt.model_dump(mode="python", warnings=False)
+            )
+        except (AttributeError, ValidationError) as error:
+            raise VerificationRunStoreError(
+                "repository acquisition attempt failed strict validation"
+            ) from error
+        if canonical_attempt != attempt:
+            raise VerificationRunStoreError("repository acquisition attempt is not canonical")
+        if canonical_attempt.terminal_state != "failed":
+            raise VerificationRunStoreError(
+                "repository acquisition failure root requires a failed attempt"
+            )
+        if canonical_attempt.repository_spec_hash != repository_spec_hash:
+            raise VerificationRunStoreError(
+                "repository acquisition attempt does not bind the repository specification"
+            )
+
+        stored = self.load(verification_run_id)
+        if stored.finalization is not None:
+            raise VerificationRunStoreError(
+                "cannot persist acquisition failure for a finalized verification run"
+            )
+        running = stored.creation.verification_run
+        if canonical_attempt.started_at < running.started_at:
+            raise VerificationRunStoreError(
+                "repository acquisition attempt precedes the verification run"
+            )
+        if not isinstance(created_at, datetime):
+            raise TypeError("created_at must be a datetime")
+        if created_at.tzinfo is None or created_at.utcoffset() != timedelta(0):
+            raise ValueError("created_at must be timezone-aware UTC")
+        if created_at < canonical_attempt.ended_at:
+            raise ValueError("acquisition failure record cannot precede its attempt")
+
+        run_key = self._run_directory(verification_run_id).name
+        attempt_reference = self._put_invocation_model(
+            canonical_attempt,
+            logical_name=f"verification-runs/{run_key}/repository/acquisition-attempt.json",
+        )
+        failure = RepositoryAcquisitionFailureRecord(
+            schema_version="1",
+            record_version="repository-acquisition-failure-v1",
+            canonicalization_version=_CANONICALIZATION_VERSION,
+            created_at=created_at,
+            verification_run_id=running.verification_run_id,
+            task_id=running.task_id,
+            task_manifest_hash=running.task_manifest_hash,
+            candidate_id=running.candidate_id,
+            base_commit=running.base_commit,
+            patch_hash=running.patch_hash,
+            repository_spec_hash=repository_spec_hash,
+            acquisition_attempt_record=attempt_reference,
+        )
+        failure_reference = self._put_invocation_model(
+            failure,
+            logical_name=f"verification-runs/{run_key}/repository/acquisition-failure.json",
+        )
+        validated = self._load_repository_acquisition_failure(stored, failure_reference)
+        if validated.failure != failure or validated.attempt != canonical_attempt:
+            raise VerificationRunStoreError(
+                "persisted repository acquisition failure changed during validation"
+            )
+        return failure_reference
 
     def finalize_completed(
         self,
@@ -315,7 +446,7 @@ class LocalVerificationRunStore(
         self,
         verification_run_id: str,
         *,
-        failure_kind: OriginalTestRunFailureKind,
+        failure_kind: VerificationRunFailureKind | OriginalTestRunFailureKind,
         evidence_index: ArtifactReference | None,
         evidence_index_kind: EvidenceRootKind | None,
         ended_at: datetime,
@@ -323,12 +454,16 @@ class LocalVerificationRunStore(
     ) -> StoredVerificationRun:
         """Commit a stable infrastructure failure with any durable evidence index."""
 
-        if not isinstance(failure_kind, OriginalTestRunFailureKind):
-            raise TypeError("failure_kind must be an OriginalTestRunFailureKind")
+        normalized_failure_kind = normalize_verification_run_failure_kind(failure_kind)
         _validate_terminal_timing(ended_at, execution_duration_ms)
         if (evidence_index is None) != (evidence_index_kind is None):
             raise ValueError("failure evidence index and kind must be supplied together")
-        if evidence_index_kind not in {None, "original_test_batch", "original_test_attempt"}:
+        if evidence_index_kind not in {
+            None,
+            "original_test_batch",
+            "original_test_attempt",
+            "repository_acquisition_failure",
+        }:
             raise ValueError("failure evidence index kind is unsupported")
         if evidence_index is not None:
             evidence_index = _revalidate_reference(evidence_index, label="failure evidence index")
@@ -349,7 +484,7 @@ class LocalVerificationRunStore(
             if (
                 stored.terminal_run is not None
                 and stored.terminal_run.status is VerificationRunStatus.FAILED
-                and stored.terminal_run.failure_reason == failure_kind.value
+                and stored.terminal_run.failure_reason == normalized_failure_kind.value
                 and stored.terminal_run.ended_at == ended_at
                 and stored.terminal_run.execution_duration_ms == execution_duration_ms
                 and root == expected_root
@@ -364,7 +499,10 @@ class LocalVerificationRunStore(
         if evidence_index is None:
             coverage: EvidenceCoverage = "no_durable_original_test_index"
         elif evidence_index_kind == "original_test_batch":
-            if failure_kind is not OriginalTestRunFailureKind.CONTROL_WORKSPACE_CLEANUP_FAILED:
+            if (
+                normalized_failure_kind
+                is not VerificationRunFailureKind.CONTROL_WORKSPACE_CLEANUP_FAILED
+            ):
                 raise VerificationRunStoreError(
                     "a complete batch failure root requires control-workspace cleanup failure"
                 )
@@ -378,6 +516,26 @@ class LocalVerificationRunStore(
             evidence_root = VerificationRunEvidenceRoot(
                 kind="original_test_batch", record=evidence_index
             )
+        elif evidence_index_kind == "repository_acquisition_failure":
+            if (
+                normalized_failure_kind
+                is not VerificationRunFailureKind.REPOSITORY_ACQUISITION_FAILED
+            ):
+                raise VerificationRunStoreError(
+                    "a repository acquisition root requires repository acquisition failure"
+                )
+            acquisition_failure = self._load_repository_acquisition_failure(
+                stored,
+                evidence_index,
+            )
+            if ended_at < acquisition_failure.latest_evidence_at:
+                raise ValueError("terminal time must not precede repository acquisition evidence")
+            expected_root_record = acquisition_failure.failure
+            coverage = "repository_acquisition_failure"
+            evidence_root = VerificationRunEvidenceRoot(
+                kind="repository_acquisition_failure",
+                record=evidence_index,
+            )
         else:
             if evidence_index_kind != "original_test_attempt":
                 raise AssertionError("validated failure evidence kind was lost")
@@ -385,13 +543,14 @@ class LocalVerificationRunStore(
             if ended_at < graph.latest_evidence_at:
                 raise ValueError("terminal time must not precede attempt evidence")
             if graph.attempt.state == "failed":
-                if graph.attempt.failure_kind != failure_kind.value:
+                if graph.attempt.failure_kind != normalized_failure_kind.value:
                     raise VerificationRunStoreError(
                         "failed attempt kind does not match the run failure"
                     )
             elif (
                 graph.attempt.state == "succeeded"
-                and failure_kind is not OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED
+                and normalized_failure_kind
+                is not VerificationRunFailureKind.EVIDENCE_INTEGRITY_FAILED
             ):
                 raise VerificationRunStoreError(
                     "a successful attempt root can index only evidence-integrity failure"
@@ -417,7 +576,7 @@ class LocalVerificationRunStore(
             evidence_root=evidence_root,
             execution_ids=execution_ids,
             test_result_ids=test_result_ids,
-            failure_kind=failure_kind,
+            failure_kind=normalized_failure_kind,
             expected_root_record=expected_root_record,
         )
 
@@ -520,7 +679,7 @@ class LocalVerificationRunStore(
         evidence_root: VerificationRunEvidenceRoot | None,
         execution_ids: tuple[str, ...],
         test_result_ids: tuple[str, ...],
-        failure_kind: OriginalTestRunFailureKind | None,
+        failure_kind: VerificationRunFailureKind | None,
         expected_root_record: PersistedModel | None,
     ) -> StoredVerificationRun:
         running = stored.creation.verification_run
@@ -621,12 +780,12 @@ class LocalVerificationRunStore(
             if (
                 manifest.failure_kind is not None
                 and manifest.failure_kind
-                is not OriginalTestRunFailureKind.CONTROL_WORKSPACE_CLEANUP_FAILED
+                is not VerificationRunFailureKind.CONTROL_WORKSPACE_CLEANUP_FAILED
             ):
                 raise VerificationRunStoreError(
                     "failed batch root has an unsupported outer failure kind"
                 )
-        else:
+        elif root.kind == "original_test_attempt":
             graph = self._load_attempt_graph(stored, root.record, require_succeeded=False)
             execution_ids = graph.execution_ids
             test_result_ids = graph.test_result_ids
@@ -642,11 +801,26 @@ class LocalVerificationRunStore(
             elif (
                 graph.attempt.state == "succeeded"
                 and manifest.failure_kind
-                is not OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED
+                is not VerificationRunFailureKind.EVIDENCE_INTEGRITY_FAILED
             ):
                 raise VerificationRunStoreError(
                     "successful attempt root has an unsupported outer failure kind"
                 )
+        else:
+            if (
+                manifest.failure_kind
+                is not VerificationRunFailureKind.REPOSITORY_ACQUISITION_FAILED
+            ):
+                raise VerificationRunStoreError(
+                    "repository acquisition root has an inconsistent outer failure kind"
+                )
+            acquisition_failure = self._load_repository_acquisition_failure(
+                stored,
+                root.record,
+            )
+            execution_ids = ()
+            test_result_ids = ()
+            latest_evidence_at = acquisition_failure.latest_evidence_at
         if execution_ids != manifest.execution_ids or test_result_ids != manifest.test_result_ids:
             raise VerificationRunStoreError("manifest child IDs do not match its evidence root")
         if manifest.created_at < latest_evidence_at:
@@ -763,6 +937,24 @@ class LocalVerificationRunStore(
             data,
             media_type="application/json",
             producer=_PRODUCER,
+            logical_name=logical_name,
+        )
+
+    def _put_invocation_model(
+        self,
+        model: BaseModel,
+        *,
+        logical_name: str,
+    ) -> ArtifactReference:
+        data = canonical_json_bytes(model)
+        if len(data) > _MAX_JSON_RECORD_BYTES:
+            raise VerificationRunStoreError(
+                f"canonical record exceeds {_MAX_JSON_RECORD_BYTES} bytes"
+            )
+        return self._artifacts.put(
+            data,
+            media_type="application/json",
+            producer=_INVOCATION_PRODUCER,
             logical_name=logical_name,
         )
 
@@ -908,6 +1100,13 @@ def _validate_run_id(value: str) -> None:
         )
 
 
+def validate_verification_run_id(value: str) -> str:
+    """Validate and return one externally supplied durable verification-run ID."""
+
+    _validate_run_id(value)
+    return value
+
+
 def _validate_terminal_timing(ended_at: datetime, execution_duration_ms: int | None) -> None:
     if not isinstance(ended_at, datetime):
         raise TypeError("ended_at must be a datetime")
@@ -922,11 +1121,17 @@ def _validate_terminal_timing(ended_at: datetime, execution_duration_ms: int | N
 
 
 __all__ = [
+    "EvidenceCoverage",
+    "EvidenceRootKind",
     "LocalVerificationRunStore",
+    "RepositoryAcquisitionFailureRecord",
     "StoredVerificationRun",
     "VerificationRunArtifactManifest",
     "VerificationRunEvidenceRoot",
+    "VerificationRunFailureKind",
     "VerificationRunFinalizationRecord",
+    "VerificationRunNotFoundError",
     "VerificationRunStartRecord",
     "VerificationRunStoreError",
+    "validate_verification_run_id",
 ]

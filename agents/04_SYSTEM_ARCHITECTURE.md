@@ -172,16 +172,38 @@ repository code runs as the same UID and can write the reserved file. JUnit is
 therefore structured framework-reported evidence rather than an independent
 oracle.
 
-This path begins from an already loaded task, stored patch, factory-produced and
-boundary-revalidated running `VerificationRun`, and successful typed acquisition
-outcome. The factory binds a caller-asserted clean verifier source revision,
+`ingest_patch_candidate` now reads one explicit local regular file through a bounded,
+identity-stable descriptor, requesting `O_NOFOLLOW` where the platform provides it and always
+performing pre/post path and descriptor identity checks. It retains exact bytes, derives a versioned
+candidate identity, and persists both the patch and canonical candidate record without automatically
+persisting the supplied source-path argument. Caller-supplied `importer_version` is trusted persisted
+metadata and must remain free of paths and secrets. This boundary validates file/byte identity, not
+unified-diff syntax or applicability;
+exact materialisation performs those checks later. The execution path then begins from the loaded
+task and candidate plus a factory-produced `VerificationRunCreation`. `VerificationInvocation` is a thin injected
+application service: it creates a fresh durable start, preflights every supported pytest command
+before network access, acquires the repository, calls `OriginalTestRunner`, and attempts one terminal
+publication for each classified orderly component outcome. Clock failures, process interruption, and
+an unprovable final publication can leave the durable start in `running`. A failed acquisition is
+never passed to the runner; its bounded
+attempt and cleanup disposition are wrapped in a run-bound acquisition-failure root. Patch,
+materialisation, original-test, and unexpected boundary failures keep distinct lifecycle kinds.
+An interruption during acquisition may instead leave a running start plus an unrooted partial
+destination. A secondary cleanup kind and retained execution-workspace or control-workspace cleanup
+authority are propagated only as runtime context on the invocation outcome or terminal exception.
+Those objects can contain host paths and service capability and never enter persisted evidence;
+host-path-free durable cleanup-failure evidence and an authorised retry/reaper owner are not yet
+composed.
+
+The factory binds a caller-asserted clean verifier source revision,
 canonical runner-owned configuration, task revision, candidate, image digest,
 module/risk-policy state, and caller-asserted tool versions; it derives both
 hashes instead of accepting them from a caller. `OriginalTestRunner` strictly
 revalidates the complete bundle, rederives its input from the supplied
 task/candidate/configuration, and refuses a raw run record. Acquisition and
 execution components exist, but one public
-command does not yet compose every input, lifecycle transition, finding, risk
+execution command does not yet construct reviewed production policies or compose every input,
+lifecycle transition, finding, risk
 assessment, and report. Production HTTPS
 acquisition has adversarial fake-runner coverage; real-Git integration uses a
 separate local fixture handle that cannot be selected by a production manifest.
@@ -191,7 +213,7 @@ has been measured against a locally available pinned image.
 ## High-level execution sequence
 
 1. **Ingest and freeze inputs.** Validate the task manifest, resolve the base
-   commit, normalise the candidate diff, record the issue verbatim, hash all
+   commit, retain and hash the exact candidate bytes, record the issue verbatim, hash all
    inputs, capture the verifier configuration, derive its versioned hash and the
    wider verification-input hash, and create an invocation-specific
    `VerificationRun`. A source identity declared dirty is rejected; cleanliness
@@ -259,13 +281,21 @@ not replace component-specific lifecycle or failure states. In particular, stage
 completion never asserts patch correctness; only the separate versioned risk
 policy emits `accept`, `flag`, `abstain`, or `inconclusive`.
 
-Both CLI and report rendering must consume the same summary projection. The default
+`patchproof run inspect` consumes the implemented conservative `RunSummaryProjection`; future
+execution CLI and report renderers must consume the same semantics. Store loading first structurally
+validates the complete reachable evidence graph, but the projection does not expose or interpret
+child test-result semantics. Inspection marks the executed Baseline and Candidate stages as finished
+without inferring pass/fail and reports adverse, missing, and conflicting signal counts as unknown.
+It separately counts explicit capability warnings and never treats intentionally `not_run` later
+stages as missing evidence. It never manufactures a risk-policy outcome or
+report path. The default
 view shows one line per stage, then the policy outcome, evidence coverage, at most
 three key reasons, counts for additional adverse, missing, or conflicting
 evidence, the logical report path, and one next action. Concise evidence sections
 form the next level; commands, logs, hashes, full traces, and provenance stay in
-linked appendices or raw artefacts. The summary cannot suppress the presence or
-count of material adverse or incomplete evidence merely to stay short.
+linked appendices or raw artefacts. The eventual complete summary cannot suppress the presence or
+count of material adverse or incomplete evidence merely to stay short; the current projection
+explicitly marks unavailable child-level counts as unknown instead.
 
 ## Module boundaries
 
@@ -284,7 +314,7 @@ provider implementation.
 | `traces` | Trace ingestion, event normalisation, ordering checks and process features | Replaying arbitrary commands by default, patch correctness verdicts |
 | `risk` | Feature contract, missingness handling, calibrated aggregation and decision policy | Running tests, inventing findings, hiding uncertainty |
 | `reports` | Report assembly and accessible offline Markdown/static-HTML rendering from stored records | Re-running checks, changing scores, unsupported claims |
-| `cli` | Progressive stage status, commands, configuration resolution, and exit status | Domain logic beyond composition or default raw-log dumping |
+| `cli` | Progressive stage status, run inspection, commands, configuration resolution, and exit status | Domain logic beyond composition or default raw-log dumping |
 
 Cross-cutting schema definitions may live in a small shared module once the
 conceptual schemas stabilise. Avoid a generic `utils` module: common code should
@@ -353,7 +383,8 @@ artefacts/
 
 The anchors refer to canonical construction, root-manifest, and lifecycle records
 in `blobs/`. The root manifest lists construction references, one optional
-original-test batch/attempt root, and execution/test IDs. It is deliberately not
+`original_test_batch`, `original_test_attempt`, or `repository_acquisition_failure` root, and
+execution/test IDs. It is deliberately not
 a flat inventory of every transitively referenced raw byte artefact.
 
 Bounded captured stdout/stderr prefixes, traces, diffs, generated tests, coverage
@@ -384,7 +415,10 @@ terminal state, so an exited command cannot hide an unverified container cleanup
 When execution-tree removal is unsafe or fails, the typed in-process error retains
 a runtime-only workspace lease so the caller can retry bounded removal after
 independently establishing container absence; that lease and its host path never
-enter persisted evidence.
+enter persisted evidence. Control-workspace release failure similarly retains a
+runtime-only `RetainedControlWorkspaces` handle containing the materializer/pair
+release authority. Invocation exposes either handle only on its runtime outcome or
+terminal exception; neither handle nor its host paths are persistable evidence.
 
 The runner-owned `OriginalTestHarnessConfiguration` is strict and immutable, with
 no dedicated host-path, socket, environment, or credential fields. Its bounded
@@ -401,9 +435,10 @@ Both preimages carry explicit identity and canonicalization versions. They are
 persisted before execution by `LocalVerificationRunStore` as content-addressed
 records referenced from one canonical `start.json` anchor. The same store can
 publish one `final.json` anchor after an orderly completed or failed transition.
-Finalisation reloads and strictly validates the identity-bearing original-test
-graph rooted at a complete batch or partial attempt, including duplicated indexes,
-workspace exports, execution/test pairs, and their bindings to the run and harness.
+Finalisation reloads and strictly validates the identity-bearing evidence graph rooted at a
+complete original-test batch, partial attempt, or failed repository-acquisition wrapper, including
+duplicated indexes, workspace exports, execution/test pairs, and their bindings to the run and
+harness.
 `completed` means the bounded workflow completed; it does not mean tests passed or
 the patch is correct.
 
@@ -413,7 +448,9 @@ settings that the runner cannot inspect. Their existing evidence remains separat
 The store validates recorded policy evidence where it is reachable, but cannot
 turn caller assertions or missing producer fields into observed provenance.
 
-`LocalArtifactStore` and `LocalVerificationRunStore` support one active
+`LocalVerificationRunStore.create_new` rejects every existing start anchor, preventing accidental
+replay of a known invocation while resume semantics remain undefined. This is not cross-process
+locking: `LocalArtifactStore` and `LocalVerificationRunStore` support one active
 control-plane process per store root, and callers must serialize access. Start and
 final anchors use owner-only directories/files, no-follow bounded reads,
 content-addressed child records, fsync, and atomic no-replace publication. They

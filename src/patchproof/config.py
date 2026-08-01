@@ -4,8 +4,9 @@ import os
 from pathlib import Path
 from typing import Self
 
-from pydantic import Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from dotenv.parser import parse_stream
+from pydantic import Field, ValidationError, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
 
 _ENV_PREFIX = "PATCHPROOF_"
 DEFAULT_ARTIFACT_DIR = Path.home() / ".patchproof" / "artifacts"
@@ -17,6 +18,10 @@ DEFAULT_GIT_EXECUTABLE = Path("/usr/bin/git")
 
 class ConfigurationError(ValueError):
     """Raised when reserved PatchProof configuration is ambiguous or misspelled."""
+
+
+class EnvironmentFileError(ConfigurationError):
+    """Raised when an explicitly selected dotenv file cannot be trusted."""
 
 
 class Settings(BaseSettings):
@@ -121,5 +126,85 @@ def load_settings(env_file: Path | None = None) -> Settings:
     if unknown_names:
         joined_names = ", ".join(unknown_names)
         raise ConfigurationError(f"unknown reserved environment variables: {joined_names}")
-    # BaseSettings supports this runtime source override, but its generated signature omits it.
-    return Settings(_env_file=env_file)  # type: ignore[call-arg]
+    if env_file is not None:
+        _validate_explicit_env_file(env_file)
+    try:
+        # BaseSettings supports this runtime source override, but its generated signature omits it.
+        return Settings(_env_file=env_file, _env_file_encoding="utf-8")  # type: ignore[call-arg]
+    except ValidationError as error:
+        raise ConfigurationError(_settings_validation_detail(error)) from error
+    except SettingsError as error:
+        raise ConfigurationError("configured settings source could not be parsed") from error
+
+
+def _validate_explicit_env_file(env_file: Path) -> None:
+    """Reject syntax that python-dotenv would otherwise warn about and skip."""
+
+    try:
+        with env_file.open("r", encoding="utf-8") as stream:
+            bindings = tuple(parse_stream(stream))
+    except (OSError, UnicodeError) as error:
+        raise EnvironmentFileError(
+            "explicit environment file could not be read as UTF-8 text"
+        ) from error
+
+    invalid_lines = tuple(binding.original.line for binding in bindings if binding.error)
+    if invalid_lines:
+        displayed_lines = ", ".join(str(line) for line in invalid_lines[:5])
+        suffix = " or later" if len(invalid_lines) > 5 else ""
+        noun = "line" if len(invalid_lines) == 1 else "lines"
+        raise EnvironmentFileError(
+            f"explicit environment file has invalid dotenv syntax at {noun} "
+            f"{displayed_lines}{suffix}"
+        )
+
+    valueless_lines = tuple(
+        binding.original.line
+        for binding in bindings
+        if binding.key is not None and binding.value is None
+    )
+    if valueless_lines:
+        raise EnvironmentFileError(
+            "explicit environment file has a valueless assignment at "
+            f"{_line_summary(valueless_lines)}"
+        )
+
+    first_line_by_key: dict[str, int] = {}
+    duplicate_lines: list[int] = []
+    for binding in bindings:
+        if binding.key is None:
+            continue
+        normalized_key = binding.key.casefold()
+        first_line = first_line_by_key.setdefault(normalized_key, binding.original.line)
+        if first_line != binding.original.line:
+            if first_line not in duplicate_lines:
+                duplicate_lines.append(first_line)
+            duplicate_lines.append(binding.original.line)
+    if duplicate_lines:
+        raise EnvironmentFileError(
+            "explicit environment file has a duplicate key at "
+            f"{_line_summary(tuple(duplicate_lines))}"
+        )
+
+
+def _line_summary(lines: tuple[int, ...]) -> str:
+    displayed = ", ".join(str(line) for line in lines[:5])
+    suffix = " or later" if len(lines) > 5 else ""
+    noun = "line" if len(lines) == 1 else "lines"
+    return f"{noun} {displayed}{suffix}"
+
+
+def _settings_validation_detail(error: ValidationError) -> str:
+    """Render bounded validation facts without raw inputs, URLs, or framework prose."""
+
+    details: list[str] = []
+    for issue in error.errors(include_input=False, include_url=False)[:3]:
+        location = ".".join(str(part) for part in issue.get("loc", ())) or "settings"
+        message = " ".join(str(issue.get("msg", "invalid value")).split())
+        if message.casefold().startswith("value error, "):
+            message = message[len("value error, ") :]
+        details.append(f"{location}: {message[:180]}")
+    if not details:
+        return "configured settings are invalid"
+    suffix = "; additional errors omitted" if error.error_count() > len(details) else ""
+    return f"invalid settings: {'; '.join(details)}{suffix}"

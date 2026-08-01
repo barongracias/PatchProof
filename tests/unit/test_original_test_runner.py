@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
 
@@ -709,6 +709,59 @@ def test_rejects_noncanonical_successful_acquisition_stage_before_persistence(
     assert not exporter.leases
 
 
+@pytest.mark.parametrize("violation", ["untrusted_host", "object_limit", "timestamp"])
+def test_rejects_successful_acquisition_policy_violation_before_materialization(
+    tmp_path: Path,
+    violation: str,
+) -> None:
+    runner, task, candidate, materializer, exporter, executor, store = _runner(tmp_path)
+    acquisition = _acquisition(task, tmp_path)
+    acquired = acquisition.acquired_repository
+    assert acquired is not None
+    attempt = acquisition.attempt
+    metadata = acquired.metadata
+    if violation == "untrusted_host":
+        policy = attempt.policy.model_copy(update={"trusted_hosts": ("example.invalid",)})
+        attempt = attempt.model_copy(
+            update={
+                "policy": policy,
+                "policy_hash": canonical_model_digest(policy),
+            }
+        )
+    elif violation == "object_limit":
+        metadata = metadata.model_copy(update={"object_count": attempt.policy.max_object_count + 1})
+        attempt = attempt.model_copy(
+            update={"success_metadata_hash": canonical_model_digest(metadata)}
+        )
+    else:
+        metadata = metadata.model_copy(
+            update={"acquired_at": attempt.ended_at + timedelta(milliseconds=1)}
+        )
+        attempt = attempt.model_copy(
+            update={"success_metadata_hash": canonical_model_digest(metadata)}
+        )
+    violating = RepositoryAcquisitionOutcome(
+        attempt=attempt,
+        acquired_repository=replace(acquired, metadata=metadata),
+    )
+    blobs_before = tuple((store.root / "blobs").iterdir())
+
+    with pytest.raises(OriginalTestRunError) as captured:
+        runner.run(
+            verification_run=_verification_run(task, candidate),
+            acquisition=violating,
+            task=task,
+            candidate=candidate,
+        )
+
+    assert captured.value.kind is OriginalTestRunFailureKind.INPUT_BINDING_MISMATCH
+    assert "recorded policy" in captured.value.detail
+    assert tuple((store.root / "blobs").iterdir()) == blobs_before
+    assert materializer.materialize_calls == 0
+    assert not exporter.leases
+    assert executor.requests == []
+
+
 @pytest.mark.parametrize(
     "manifest_bytes",
     [
@@ -1171,6 +1224,45 @@ def test_rejects_materializer_output_not_bound_to_candidate(tmp_path: Path) -> N
     assert materializer.release_calls == 1
 
 
+def test_primary_failure_preserves_control_workspace_cleanup_authority(
+    tmp_path: Path,
+) -> None:
+    runner, task, candidate, materializer, _exporter, _executor, _store = _runner(tmp_path)
+    materializer.pair = replace(
+        materializer.pair,
+        candidate=replace(
+            materializer.pair.candidate,
+            metadata=replace(
+                materializer.pair.candidate.metadata,
+                candidate_id="different-candidate",
+            ),
+        ),
+    )
+    materializer.fail_release = True
+
+    with pytest.raises(OriginalTestRunError) as captured:
+        runner.run(
+            verification_run=_verification_run(task, candidate),
+            acquisition=_acquisition(task, tmp_path),
+            task=task,
+            candidate=candidate,
+        )
+
+    error = captured.value
+    assert error.kind is OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED
+    assert error.secondary_failure_kind is (
+        OriginalTestRunFailureKind.CONTROL_WORKSPACE_CLEANUP_FAILED
+    )
+    assert error.retained_control_workspaces is not None
+    assert materializer.release_calls == 1
+
+    materializer.fail_release = False
+    error.retained_control_workspaces.release()
+
+    assert error.retained_control_workspaces.released
+    assert materializer.release_calls == 2
+
+
 def test_reports_control_workspace_cleanup_failure_after_recording(tmp_path: Path) -> None:
     runner, task, candidate, materializer, exporter, _executor, _store = _runner(tmp_path)
     materializer.fail_release = True
@@ -1188,6 +1280,7 @@ def test_reports_control_workspace_cleanup_failure_after_recording(tmp_path: Pat
     assert b'"attempt_record"' in _store.read(captured.value.evidence_index, max_bytes=100_000)
     assert all(lease.closed for lease in exporter.leases)
     assert materializer.release_calls == 1
+    assert captured.value.retained_control_workspaces is not None
 
 
 def test_mid_batch_failure_persists_index_to_prior_and_partial_evidence(tmp_path: Path) -> None:

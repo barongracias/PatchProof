@@ -14,10 +14,11 @@ import hashlib
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Literal, Protocol, Self
+from urllib.parse import urlsplit
 
 from pydantic import ConfigDict, Field, ValidationError, model_validator
 
@@ -121,8 +122,9 @@ class ExecutionWorkspaceDisposition(StrEnum):
 class OriginalTestRunError(RuntimeError):
     """Infrastructure/configuration failure around paired original-test execution.
 
-    ``retained_workspace`` is runtime-only cleanup authority. A caller must establish
-    container absence independently before asking that lease to remove its retained tree.
+    ``retained_workspace`` and ``retained_control_workspaces`` are runtime-only cleanup
+    authorities. A caller must establish container absence independently before asking an
+    execution-workspace lease to remove its retained tree.
     """
 
     def __init__(
@@ -134,7 +136,10 @@ class OriginalTestRunError(RuntimeError):
         recorded_workspace_export: RecordedWorkspaceExport | None = None,
         workspace_disposition: ExecutionWorkspaceDisposition | None = None,
         retained_workspace: ExecutionWorkspace | None = None,
+        retained_control_workspaces: RetainedControlWorkspaces | None = None,
+        secondary_failure_kind: OriginalTestRunFailureKind | None = None,
         evidence_index: ArtifactReference | None = None,
+        evidence_index_kind: Literal["original_test_batch", "original_test_attempt"] | None = None,
     ) -> None:
         self.kind = kind
         self.detail = detail
@@ -142,7 +147,12 @@ class OriginalTestRunError(RuntimeError):
         self.recorded_workspace_export = recorded_workspace_export
         self.workspace_disposition = workspace_disposition
         self.retained_workspace = retained_workspace
+        self.retained_control_workspaces = retained_control_workspaces
+        self.secondary_failure_kind = secondary_failure_kind
         self.evidence_index = evidence_index
+        self.evidence_index_kind = evidence_index_kind
+        if (evidence_index is None) != (evidence_index_kind is None):
+            raise ValueError("original-test evidence index and kind must be supplied together")
         super().__init__(f"{kind.value}: {detail}")
 
 
@@ -159,6 +169,23 @@ class WorkspaceMaterializationService(Protocol):
     ) -> MaterializedWorkspacePair: ...
 
     def release(self, pair: MaterializedWorkspacePair) -> None: ...
+
+
+@dataclass(slots=True)
+class RetainedControlWorkspaces:
+    """Runtime-only authority for retrying release of one materialized pair."""
+
+    _materializer: WorkspaceMaterializationService = field(repr=False)
+    _pair: MaterializedWorkspacePair = field(repr=False)
+    released: bool = field(default=False, init=False)
+
+    def release(self) -> None:
+        """Retry release; retain authority when the materializer raises again."""
+
+        if self.released:
+            return
+        self._materializer.release(self._pair)
+        self.released = True
 
 
 class WorkspaceExportService(Protocol):
@@ -499,7 +526,7 @@ class OriginalTestRunner:
 
         verification_run, image = self._validate_bindings(verification_run, task, candidate)
         run_record = verification_run.verification_run
-        instrumented_commands = self._preflight_commands(task)
+        instrumented_commands = preflight_original_test_commands(task)
         repository = self._validate_acquisition(task=task, acquisition=acquisition)
         try:
             acquisition_attempt_record, acquisition_metadata_record = self._persist_acquisition(
@@ -542,6 +569,22 @@ class OriginalTestRunner:
             try:
                 self._materializer.release(pair)
             except Exception as cleanup_error:
+                retained = RetainedControlWorkspaces(self._materializer, pair)
+                if isinstance(error, OriginalTestRunError):
+                    error.secondary_failure_kind = (
+                        OriginalTestRunFailureKind.CONTROL_WORKSPACE_CLEANUP_FAILED
+                    )
+                    error.retained_control_workspaces = retained
+                else:
+                    # BaseException subclasses intentionally propagate, but preserve the
+                    # retry authority on normal exception objects where Python permits it.
+                    try:
+                        error.__dict__["secondary_failure_kind"] = (
+                            OriginalTestRunFailureKind.CONTROL_WORKSPACE_CLEANUP_FAILED
+                        )
+                        error.__dict__["retained_control_workspaces"] = retained
+                    except (AttributeError, TypeError):
+                        pass
                 error.add_note(
                     f"control-workspace release also failed ({type(cleanup_error).__name__})"
                 )
@@ -552,7 +595,12 @@ class OriginalTestRunner:
             raise OriginalTestRunError(
                 OriginalTestRunFailureKind.CONTROL_WORKSPACE_CLEANUP_FAILED,
                 f"control-workspace release raised {type(cleanup_error).__name__}",
+                retained_control_workspaces=RetainedControlWorkspaces(
+                    self._materializer,
+                    pair,
+                ),
                 evidence_index=evidence.batch_record,
+                evidence_index_kind="original_test_batch",
             ) from cleanup_error
         return evidence
 
@@ -718,12 +766,14 @@ class OriginalTestRunner:
                     failed_record = attempt_record
                 if isinstance(error, OriginalTestRunError):
                     error.evidence_index = failed_record
+                    error.evidence_index_kind = "original_test_attempt"
                     raise
                 if isinstance(error, Exception):
                     raise OriginalTestRunError(
                         wrapped_kind,
                         f"execution slice raised {type(error).__name__}",
                         evidence_index=failed_record,
+                        evidence_index_kind="original_test_attempt",
                     ) from error
                 error.add_note(f"partial evidence index: {failed_record.digest}")
                 raise
@@ -777,6 +827,7 @@ class OriginalTestRunner:
                     recorded_execution=execution,
                     recorded_workspace_export=workspace_export,
                     evidence_index=failed_record,
+                    evidence_index_kind="original_test_attempt",
                 ) from error
 
         command_count = len(commands)
@@ -819,6 +870,7 @@ class OriginalTestRunner:
                 OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED,
                 f"final attempt-index persistence raised {type(error).__name__}",
                 evidence_index=failed_record,
+                evidence_index_kind="original_test_attempt",
             ) from error
         batch = OriginalTestBatchRecord(
             schema_version="1",
@@ -877,6 +929,7 @@ class OriginalTestRunner:
                 OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED,
                 f"paired batch persistence raised {type(error).__name__}",
                 evidence_index=failed_record,
+                evidence_index_kind="original_test_attempt",
             ) from error
         return PairedOriginalTestEvidence(
             batch=batch,
@@ -1230,21 +1283,6 @@ class OriginalTestRunner:
         issued_ids.add(value)
         return value
 
-    @staticmethod
-    def _preflight_commands(
-        task: LoadedTaskManifest,
-    ) -> tuple[InstrumentedPytestCommand, ...]:
-        commands: list[InstrumentedPytestCommand] = []
-        for index, declared in enumerate(task.manifest.original_test_commands):
-            try:
-                commands.append(instrument_pytest_command(declared.argv))
-            except PytestCommandError as error:
-                raise OriginalTestRunError(
-                    OriginalTestRunFailureKind.UNSUPPORTED_COMMAND,
-                    f"manifest test command {index} is outside the Phase 1 pytest subset",
-                ) from error
-        return tuple(commands)
-
     def _validate_bindings(
         self,
         verification: VerificationRunCreation,
@@ -1370,7 +1408,42 @@ class OriginalTestRunner:
                 OriginalTestRunFailureKind.INPUT_BINDING_MISMATCH,
                 "repository acquisition evidence does not match the loaded task",
             )
+        host = _canonical_hostname(metadata.resolved_url)
+        if (
+            host is None
+            or host not in attempt.policy.trusted_hosts
+            or metadata.object_count > attempt.policy.max_object_count
+            or metadata.repository_size_bytes > attempt.policy.max_repository_bytes
+            or metadata.object_database_size_bytes > attempt.policy.max_repository_bytes
+            or not (attempt.started_at <= metadata.acquired_at <= attempt.ended_at)
+        ):
+            raise OriginalTestRunError(
+                OriginalTestRunFailureKind.INPUT_BINDING_MISMATCH,
+                "repository acquisition evidence violates its recorded policy",
+            )
         return handle
+
+
+def preflight_original_test_commands(
+    task: LoadedTaskManifest,
+) -> tuple[InstrumentedPytestCommand, ...]:
+    """Validate every declared command before acquisition or materialisation.
+
+    The runner calls this again at its own trust boundary.  The outer invocation
+    also calls it immediately after durable start so an unsupported manifest never
+    causes network access.
+    """
+
+    commands: list[InstrumentedPytestCommand] = []
+    for index, declared in enumerate(task.manifest.original_test_commands):
+        try:
+            commands.append(instrument_pytest_command(declared.argv))
+        except PytestCommandError as error:
+            raise OriginalTestRunError(
+                OriginalTestRunFailureKind.UNSUPPORTED_COMMAND,
+                f"manifest test command {index} is outside the Phase 1 pytest subset",
+            ) from error
+    return tuple(commands)
 
 
 def _capture_junit(
@@ -1704,6 +1777,16 @@ def _identity_key(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def _canonical_hostname(repository_url: str) -> str | None:
+    host = urlsplit(repository_url).hostname
+    if host is None or host.endswith("."):
+        return None
+    try:
+        return host.encode("idna").decode("ascii").casefold()
+    except UnicodeError:
+        return None
+
+
 def _random_id(prefix: str) -> str:
     return f"{prefix}-{uuid.uuid4().hex}"
 
@@ -1722,7 +1805,9 @@ __all__ = [
     "OriginalTestRunner",
     "PairedOriginalTestEvidence",
     "RecordedWorkspaceExport",
+    "RetainedControlWorkspaces",
     "WorkspaceExportService",
     "WorkspaceMaterializationRecord",
     "WorkspaceMaterializationService",
+    "preflight_original_test_commands",
 ]
