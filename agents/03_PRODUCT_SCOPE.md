@@ -13,7 +13,9 @@ construction records and one orderly completed or failed transition for a known 
 patch ingestion derives a versioned candidate identity and canonical candidate record from exact
 bytes, and an injected application service composes fresh durable starts with acquisition and
 original tests. Orderly acquisition failures now retain a run-bound acquisition-failure
-wrapper/root. A read-only `patchproof run inspect` command
+wrapper/root. Local artefact handles explicitly select writable or read-only mode; a writable
+session holds one fail-fast root-exclusive POSIX lease, while read-only sessions require existing
+layout and remain lock-free. A read-only `patchproof run inspect` command
 projects durable state into the seven presentation stages while explicitly leaving child-result
 semantics, policy outcome, and report unavailable. It does not
 provide checkpoints, process-crash recovery, shared-writer coordination, discovery indexes,
@@ -22,7 +24,7 @@ production HTTPS acquisition has only
 fake-runner coverage, actual-Git integration uses a test-only local provider, no approved pinned local
 image has been available for the opt-in live-Docker tests, and the repeatability/adversarial exit gate
 and public end-to-end execution CLI remain open. Reviewed production composition, trusted
-source/tool collection, writer locking, outer deadlines/cancellation, successful-acquisition
+source/tool collection, outer deadlines/cancellation, successful-acquisition
 retention/recovery, host-path-free durable evidence for secondary cleanup failures, and an
 authorised runtime retry/reaper owner also remain open. Documents may describe later planned
 capabilities; current

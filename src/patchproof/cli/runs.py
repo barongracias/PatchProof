@@ -46,8 +46,8 @@ def load_run_projection(
     verification_run_id = validate_verification_run_id(verification_run_id)
     settings = load_settings(env_file=env_file)
     _require_existing_run_store(settings.artifact_dir)
-    artifacts = LocalArtifactStore(settings.artifact_dir)
-    stored = LocalVerificationRunStore(artifacts).load(verification_run_id)
+    with LocalArtifactStore(settings.artifact_dir, writable=False) as artifacts:
+        stored = LocalVerificationRunStore(artifacts).load(verification_run_id)
     return project_run_summary(stored)
 
 

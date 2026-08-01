@@ -562,7 +562,7 @@ def _runner(
     FakeExecutor,
     LocalArtifactStore,
 ]:
-    store = LocalArtifactStore(tmp_path / "artifacts")
+    store = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     task, candidate = _task_and_candidate(
         store,
         command_argv=command_argv,
@@ -592,6 +592,73 @@ def _runner(
         id_factory=lambda _prefix: next(identifiers),
     )
     return runner, task, candidate, materializer, exporter, fake_executor, store
+
+
+def test_read_only_store_fails_before_original_test_side_effects(tmp_path: Path) -> None:
+    (
+        _writable_runner,
+        task,
+        candidate,
+        materializer,
+        exporter,
+        executor,
+        writable_store,
+    ) = _runner(tmp_path)
+    root = writable_store.root
+    writable_store.close()
+    store = LocalArtifactStore(root, writable=False)
+    clock_calls = 0
+    monotonic_calls = 0
+    identifier_calls = 0
+
+    def clock() -> datetime:
+        nonlocal clock_calls
+        clock_calls += 1
+        return NOW
+
+    def monotonic_ns() -> int:
+        nonlocal monotonic_calls
+        monotonic_calls += 1
+        return 1_000_000
+
+    def identifier(_prefix: str) -> str:
+        nonlocal identifier_calls
+        identifier_calls += 1
+        return "unexpected-record"
+
+    runner = OriginalTestRunner(
+        store=store,
+        materializer=materializer,
+        exporter=exporter,
+        docker_client=FakeDockerClient(),
+        configuration=_configuration(),
+        executor=executor,
+        clock=clock,
+        monotonic_ns=monotonic_ns,
+        id_factory=identifier,
+    )
+    blobs_before = {path.name: path.read_bytes() for path in sorted((root / "blobs").iterdir())}
+
+    with pytest.raises(
+        OriginalTestRunError,
+        match=r"requires active.*writer authority",
+    ) as raised:
+        runner.run(
+            verification_run=_verification_run(task, candidate),
+            acquisition=_acquisition(task, tmp_path),
+            task=task,
+            candidate=candidate,
+        )
+
+    assert raised.value.kind is OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED
+    assert materializer.materialize_calls == materializer.release_calls == 0
+    assert exporter.roles == []
+    assert exporter.leases == []
+    assert executor.requests == []
+    assert clock_calls == monotonic_calls == identifier_calls == 0
+    assert {
+        path.name: path.read_bytes() for path in sorted((root / "blobs").iterdir())
+    } == blobs_before
 
 
 def test_runs_fresh_baseline_then_candidate_and_persists_typed_evidence(

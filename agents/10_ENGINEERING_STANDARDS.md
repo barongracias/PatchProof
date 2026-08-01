@@ -33,6 +33,22 @@ the standard library or existing dependencies. Record consequential runtime addi
 - Expose the smallest stable public surface; early modules may remain internal until their contract is
   exercised by more than one consumer.
 
+## Local artefact-store sessions
+
+- Every `LocalArtifactStore` construction declares `writable=True` or `writable=False`; do not infer
+  authority from which method a caller later invokes.
+- Context-manage writable handles. They hold the root-exclusive process lease for their full
+  lifetime, and every producer or lifecycle mutation must borrow live writer authority through the
+  complete effectful boundary. `close()` must wait and never release authority mid-operation.
+- Use read-only handles only for known-existing layout. They must not create directories or blobs,
+  acquire the writer lease, or block concurrent inspection.
+- Treat the lease as fail-fast single-writer coordination only. Do not delete a supposed stale lock,
+  infer safety from PID or age, share it across a fork, or present it as recovery or same-UID
+  authentication.
+- Use writable roots only on reliable local filesystems with native directory-`flock` semantics.
+  Treat network and user-space locking as unsupported. Keep local Linux unmeasured until its full
+  coordination suite has actually run.
+
 ## Types and data validation
 
 All functions have parameter and return annotations. Use precise types, enums for closed vocabularies,

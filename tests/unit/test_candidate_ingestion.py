@@ -11,6 +11,7 @@ from typing import cast
 
 import pytest
 
+import patchproof.tasks.candidates as candidate_ingestion
 from patchproof.artifacts import ArtefactStoreError, ArtifactReference, LocalArtifactStore
 from patchproof.serialization import canonical_json_bytes
 from patchproof.tasks import (
@@ -67,9 +68,41 @@ def _write_patch(path: Path, data: bytes = PATCH_BYTES) -> Path:
     return path
 
 
+def test_read_only_store_is_rejected_before_candidate_source_is_read(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    patch_path = _write_patch(tmp_path / "private-source.patch")
+    root = tmp_path / "artifacts"
+    writable = LocalArtifactStore(root, writable=True)
+    writable.close()
+    store = LocalArtifactStore(root, writable=False)
+    read_calls = 0
+
+    def unexpected_read(path: Path, *, max_bytes: int) -> bytes:
+        nonlocal read_calls
+        del path, max_bytes
+        read_calls += 1
+        return PATCH_BYTES
+
+    monkeypatch.setattr(candidate_ingestion, "_read_bounded_regular_file", unexpected_read)
+
+    with pytest.raises(CandidateIngestionError, match=r"requires active.*writer authority"):
+        ingest_patch_candidate(
+            patch_path,
+            task=_task(),
+            store=store,
+            recorded_at=NOW,
+            importer_version="patchproof@0.1.0",
+        )
+
+    assert read_calls == 0
+    assert not tuple((root / "blobs").iterdir())
+
+
 def test_ingestion_persists_exact_patch_and_canonical_candidate_record(tmp_path: Path) -> None:
     patch_path = _write_patch(tmp_path / "submitted.patch")
-    store = LocalArtifactStore(tmp_path / "artifacts")
+    store = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     task = _task()
 
     ingested = ingest_patch_candidate(
@@ -110,7 +143,7 @@ def test_stable_snapshots_have_deterministic_identity_and_canonical_records(
 ) -> None:
     first_path = _write_patch(tmp_path / "first.patch")
     second_path = _write_patch(tmp_path / "renamed.patch")
-    store = LocalArtifactStore(tmp_path / "artifacts")
+    store = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     task = _task()
 
     first = ingest_patch_candidate(
@@ -149,7 +182,7 @@ def test_stable_snapshots_have_deterministic_identity_and_canonical_records(
 def test_candidate_identity_changes_with_exact_patch_or_task_identity(tmp_path: Path) -> None:
     first_path = _write_patch(tmp_path / "first.patch")
     second_path = _write_patch(tmp_path / "second.patch", PATCH_BYTES + b"# exact-byte-change\n")
-    store = LocalArtifactStore(tmp_path / "artifacts")
+    store = LocalArtifactStore(tmp_path / "artifacts", writable=True)
 
     first = ingest_patch_candidate(
         first_path,
@@ -179,7 +212,7 @@ def test_candidate_identity_changes_with_exact_patch_or_task_identity(tmp_path: 
 
 def test_persisted_candidate_metadata_never_contains_the_local_source_path(tmp_path: Path) -> None:
     patch_path = _write_patch(tmp_path / "private-worktree-secret-name.patch")
-    store = LocalArtifactStore(tmp_path / "artifacts")
+    store = LocalArtifactStore(tmp_path / "artifacts", writable=True)
 
     ingested = ingest_patch_candidate(
         patch_path,
@@ -200,7 +233,7 @@ def test_ingestion_rejects_symlinks_non_regular_files_and_missing_files(tmp_path
     target = _write_patch(tmp_path / "target.patch")
     symlink = tmp_path / "candidate.patch"
     symlink.symlink_to(target)
-    store = LocalArtifactStore(tmp_path / "artifacts")
+    store = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     task = _task()
 
     with pytest.raises(CandidateIngestionError, match="must not be a symlink"):
@@ -234,7 +267,7 @@ def test_ingestion_bounds_patch_bytes_before_and_during_read(
     tmp_path: Path,
 ) -> None:
     oversized = _write_patch(tmp_path / "oversized.patch", b"x" * 9)
-    store = LocalArtifactStore(tmp_path / "artifacts")
+    store = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     task = _task()
     with pytest.raises(CandidateIngestionError, match="limit is 8 bytes"):
         ingest_patch_candidate(
@@ -276,7 +309,7 @@ def test_ingestion_rejects_a_file_changed_while_reading(
     tmp_path: Path,
 ) -> None:
     patch_path = _write_patch(tmp_path / "changing.patch")
-    store = LocalArtifactStore(tmp_path / "artifacts")
+    store = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     original_read = os.read
     changed = False
 
@@ -310,7 +343,7 @@ def test_file_type_swap_cannot_block_patch_open(
     tmp_path: Path,
 ) -> None:
     patch_path = _write_patch(tmp_path / "candidate.patch")
-    store = LocalArtifactStore(tmp_path / "artifacts")
+    store = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     original_open = os.open
 
     def swap_to_fifo(path: Path, flags: int) -> int:
@@ -335,7 +368,7 @@ def test_maximum_patch_size_is_positive_and_cannot_exceed_the_global_limit(
     max_bytes: int,
 ) -> None:
     patch_path = _write_patch(tmp_path / "candidate.patch")
-    store = LocalArtifactStore(tmp_path / "artifacts")
+    store = LocalArtifactStore(tmp_path / "artifacts", writable=True)
 
     with pytest.raises(ValueError, match="max_bytes must be an integer between"):
         ingest_patch_candidate(
@@ -366,7 +399,7 @@ def test_ingestion_rejects_inconsistent_task_identity(tmp_path: Path) -> None:
         ingest_patch_candidate(
             patch_path,
             task=forged,
-            store=LocalArtifactStore(tmp_path / "artifacts"),
+            store=LocalArtifactStore(tmp_path / "artifacts", writable=True),
             recorded_at=NOW,
             importer_version="patchproof@0.1.0",
         )
@@ -377,7 +410,7 @@ def test_ingestion_requires_a_pathlib_path(tmp_path: Path) -> None:
         ingest_patch_candidate(
             cast(Path, str(tmp_path / "candidate.patch")),
             task=_task(),
-            store=LocalArtifactStore(tmp_path / "artifacts"),
+            store=LocalArtifactStore(tmp_path / "artifacts", writable=True),
             recorded_at=NOW,
             importer_version="patchproof@0.1.0",
         )
@@ -401,7 +434,7 @@ def test_invalid_import_provenance_is_reported_as_ingestion_failure(
         ingest_patch_candidate(
             patch_path,
             task=_task(),
-            store=LocalArtifactStore(tmp_path / "artifacts"),
+            store=LocalArtifactStore(tmp_path / "artifacts", writable=True),
             recorded_at=recorded_at,
             importer_version=importer_version,
         )
@@ -414,7 +447,7 @@ def test_artifact_store_failures_are_normalized_without_leaking_detail(
     failing_put: int,
 ) -> None:
     patch_path = _write_patch(tmp_path / "private-source.patch")
-    store = LocalArtifactStore(tmp_path / "artifacts")
+    store = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     original_put = LocalArtifactStore.put
     put_count = 0
 

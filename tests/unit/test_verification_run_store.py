@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -986,15 +987,121 @@ def _run_directory(root: Path, run_id: str) -> Path:
     return root / "verification-runs" / key
 
 
+def _evidence_tree_snapshot(root: Path) -> dict[str, tuple[int, int, int, bytes]]:
+    """Capture durable blob and anchor identity for mutation checks."""
+
+    snapshot: dict[str, tuple[int, int, int, bytes]] = {}
+    for evidence_root in (root / "blobs", root / "verification-runs"):
+        if not evidence_root.exists():
+            continue
+        for path in (evidence_root, *sorted(evidence_root.rglob("*"))):
+            metadata = path.lstat()
+            contents = path.read_bytes() if stat.S_ISREG(metadata.st_mode) else b""
+            snapshot[path.relative_to(root).as_posix()] = (
+                metadata.st_mode,
+                metadata.st_ino,
+                metadata.st_size,
+                contents,
+            )
+    return snapshot
+
+
+def test_read_only_store_loads_but_rejects_every_mutation_without_changes(
+    tmp_path: Path,
+) -> None:
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
+    creation = _creation(artifacts)
+    writable_runs = LocalVerificationRunStore(artifacts)
+    created = writable_runs.create_new(creation)
+    evidence = _successful_evidence(artifacts, creation)
+    attempt = _failed_acquisition_attempt()
+    repository_spec_hash = attempt.repository_spec_hash
+    assert repository_spec_hash is not None
+    artifacts.close()
+
+    read_only_artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=False)
+    read_only_runs = LocalVerificationRunStore(read_only_artifacts)
+    assert read_only_runs.load(creation.verification_run.verification_run_id) == created
+    before = _evidence_tree_snapshot(read_only_artifacts.root)
+
+    mutations = (
+        lambda: read_only_runs.create(creation),
+        lambda: read_only_runs.create_new(creation),
+        lambda: read_only_runs.persist_acquisition_failure(
+            creation.verification_run.verification_run_id,
+            attempt=attempt,
+            repository_spec_hash=repository_spec_hash,
+            created_at=NOW + timedelta(seconds=2),
+        ),
+        lambda: read_only_runs.finalize_completed(
+            creation.verification_run.verification_run_id,
+            evidence=evidence,
+            ended_at=END,
+            execution_duration_ms=3_000,
+        ),
+        lambda: read_only_runs.finalize_failed(
+            creation.verification_run.verification_run_id,
+            failure_kind=VerificationRunFailureKind.UNEXPECTED_INVOCATION_FAILURE,
+            evidence_index=None,
+            evidence_index_kind=None,
+            ended_at=END,
+            execution_duration_ms=3_000,
+        ),
+    )
+    for mutate in mutations:
+        with pytest.raises(VerificationRunStoreError, match="writer lease"):
+            mutate()
+        assert _evidence_tree_snapshot(read_only_artifacts.root) == before
+
+
+def test_read_only_store_does_not_create_a_missing_run_layout(tmp_path: Path) -> None:
+    root = tmp_path / "artifacts"
+    artifacts = LocalArtifactStore(root, writable=True)
+    artifacts.close()
+    runs_root = root / "verification-runs"
+    assert not runs_root.exists()
+
+    read_only_artifacts = LocalArtifactStore(root, writable=False)
+    with pytest.raises(VerificationRunStoreError, match="verification-run directory"):
+        LocalVerificationRunStore(read_only_artifacts)
+
+    assert not runs_root.exists()
+
+
+def test_run_store_rejects_a_closed_artifact_handle_at_construction(tmp_path: Path) -> None:
+    root = tmp_path / "artifacts"
+    writer = LocalArtifactStore(root, writable=True)
+    LocalVerificationRunStore(writer)
+    writer.close()
+    reader = LocalArtifactStore(root, writable=False)
+    reader.close()
+
+    for closed_store in (writer, reader):
+        with pytest.raises(VerificationRunStoreError, match="open artefact-store session"):
+            LocalVerificationRunStore(closed_store)
+
+
+def test_run_store_rejects_load_after_its_artifact_session_closes(tmp_path: Path) -> None:
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
+    creation = _creation(artifacts)
+    store = LocalVerificationRunStore(artifacts)
+    store.create_new(creation)
+
+    artifacts.close()
+
+    with pytest.raises(VerificationRunStoreError, match="open artefact-store session"):
+        store.load(creation.verification_run.verification_run_id)
+
+
 def test_create_uses_hashed_anchor_and_reloads_after_restart(tmp_path: Path) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     store = LocalVerificationRunStore(artifacts)
 
     created = store.create(creation)
-    reloaded = LocalVerificationRunStore(LocalArtifactStore(tmp_path / "artifacts")).load(
-        creation.verification_run.verification_run_id
-    )
+    reloaded = LocalVerificationRunStore(
+        LocalArtifactStore(tmp_path / "artifacts", writable=False)
+    ).load(creation.verification_run.verification_run_id)
 
     run_directory = _run_directory(artifacts.root, creation.verification_run.verification_run_id)
     assert run_directory.is_dir()
@@ -1008,7 +1115,7 @@ def test_create_uses_hashed_anchor_and_reloads_after_restart(tmp_path: Path) -> 
 def test_same_create_is_idempotent_but_conflicting_run_id_is_rejected(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     store = LocalVerificationRunStore(artifacts)
     creation = _creation(artifacts)
 
@@ -1028,7 +1135,7 @@ def test_same_create_is_idempotent_but_conflicting_run_id_is_rejected(
 def test_create_new_rejects_every_existing_start_without_changing_create(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     store = LocalVerificationRunStore(artifacts)
     creation = _creation(artifacts)
 
@@ -1054,7 +1161,7 @@ def test_lifecycle_failure_taxonomy_is_a_strict_superset_of_original_tests() -> 
 def test_failed_acquisition_root_is_run_bound_durable_and_idempotent(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     store = LocalVerificationRunStore(artifacts)
     creation = _creation(artifacts)
     store.create_new(creation)
@@ -1104,7 +1211,7 @@ def test_failed_acquisition_root_is_run_bound_durable_and_idempotent(
     assert finalized.artifact_manifest.evidence_root is not None
     assert finalized.artifact_manifest.evidence_root.record == failure_reference
     assert (
-        LocalVerificationRunStore(LocalArtifactStore(tmp_path / "artifacts")).load(
+        LocalVerificationRunStore(LocalArtifactStore(tmp_path / "artifacts", writable=False)).load(
             creation.verification_run.verification_run_id
         )
         == finalized
@@ -1114,7 +1221,7 @@ def test_failed_acquisition_root_is_run_bound_durable_and_idempotent(
 def test_acquisition_failure_persistence_rejects_spec_and_time_mismatches(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     store = LocalVerificationRunStore(artifacts)
     creation = _creation(artifacts)
     store.create_new(creation)
@@ -1163,7 +1270,7 @@ def test_acquisition_failure_root_rejects_forged_binding_fields(
     update: dict[str, object],
     error_match: str,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     store = LocalVerificationRunStore(artifacts)
     creation = _creation(artifacts)
     store.create_new(creation)
@@ -1202,7 +1309,7 @@ def test_acquisition_failure_root_rejects_forged_binding_fields(
 def test_acquisition_failure_root_requires_exact_producer_and_outer_kind(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     store = LocalVerificationRunStore(artifacts)
     creation = _creation(artifacts)
     store.create_new(creation)
@@ -1247,7 +1354,7 @@ def test_acquisition_failure_root_requires_exact_producer_and_outer_kind(
 def test_failed_finalization_without_index_is_durable_and_idempotent(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     store = LocalVerificationRunStore(artifacts)
     creation = _creation(artifacts)
     store.create(creation)
@@ -1275,7 +1382,7 @@ def test_failed_finalization_without_index_is_durable_and_idempotent(
     assert finalized.artifact_manifest.evidence_coverage == "no_durable_original_test_index"
     assert repeated.finalization == finalized.finalization
     assert (
-        LocalVerificationRunStore(LocalArtifactStore(tmp_path / "artifacts")).load(
+        LocalVerificationRunStore(LocalArtifactStore(tmp_path / "artifacts", writable=False)).load(
             creation.verification_run.verification_run_id
         )
         == finalized
@@ -1285,7 +1392,7 @@ def test_failed_finalization_without_index_is_durable_and_idempotent(
 def test_completed_finalization_derives_child_ids_from_persisted_batch(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     store = LocalVerificationRunStore(artifacts)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
@@ -1316,7 +1423,7 @@ def test_completed_finalization_derives_child_ids_from_persisted_batch(
 def test_failing_candidate_tests_still_finalize_the_workflow_as_completed(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     store = LocalVerificationRunStore(artifacts)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation, candidate_passed=False)
@@ -1335,7 +1442,7 @@ def test_failing_candidate_tests_still_finalize_the_workflow_as_completed(
 
 
 def test_failed_finalization_accepts_a_partial_attempt_root(tmp_path: Path) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     store = LocalVerificationRunStore(artifacts)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
@@ -1371,7 +1478,7 @@ def test_failed_finalization_accepts_a_partial_attempt_root(tmp_path: Path) -> N
 
 
 def test_failed_cleanup_can_retain_a_complete_batch_root(tmp_path: Path) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     store = LocalVerificationRunStore(artifacts)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
@@ -1401,7 +1508,7 @@ def test_terminal_idempotency_rejects_different_timing(
     tmp_path: Path,
     terminal_status: str,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     store = LocalVerificationRunStore(artifacts)
     creation = _creation(artifacts)
     store.create(creation)
@@ -1447,7 +1554,7 @@ def test_terminal_idempotency_rejects_different_timing(
 
 
 def test_noncanonical_start_anchor_is_rejected(tmp_path: Path) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     store = LocalVerificationRunStore(artifacts)
     store.create(creation)
@@ -1462,7 +1569,7 @@ def test_noncanonical_start_anchor_is_rejected(tmp_path: Path) -> None:
 
 
 def test_tampered_construction_blob_is_rejected(tmp_path: Path) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     store = LocalVerificationRunStore(artifacts)
     created = store.create(creation)
@@ -1477,7 +1584,7 @@ def test_tampered_construction_blob_is_rejected(tmp_path: Path) -> None:
 def test_completed_finalization_rejects_a_tampered_execution_record(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
     store = LocalVerificationRunStore(artifacts)
@@ -1498,7 +1605,7 @@ def test_completed_finalization_rejects_a_tampered_execution_record(
 def test_completed_finalization_revalidates_artifact_references(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
     store = LocalVerificationRunStore(artifacts)
@@ -1531,7 +1638,7 @@ def test_failed_final_anchor_publication_leaves_running_state(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     store = LocalVerificationRunStore(artifacts)
     store.create(creation)
@@ -1553,9 +1660,9 @@ def test_failed_final_anchor_publication_leaves_running_state(
             execution_duration_ms=3_000,
         )
 
-    reloaded = LocalVerificationRunStore(LocalArtifactStore(tmp_path / "artifacts")).load(
-        creation.verification_run.verification_run_id
-    )
+    reloaded = LocalVerificationRunStore(
+        LocalArtifactStore(tmp_path / "artifacts", writable=False)
+    ).load(creation.verification_run.verification_run_id)
     assert reloaded.current_run.status is VerificationRunStatus.RUNNING
     assert reloaded.finalization is None
 
@@ -1564,7 +1671,7 @@ def test_failed_start_anchor_publication_can_be_retried_without_false_state(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     store = LocalVerificationRunStore(artifacts)
     original_publish = store._publish_anchor
@@ -1584,7 +1691,7 @@ def test_failed_start_anchor_publication_can_be_retried_without_false_state(
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permission checks required")
 def test_unsafe_anchor_permissions_are_rejected(tmp_path: Path) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     store = LocalVerificationRunStore(artifacts)
     store.create(creation)
@@ -1599,7 +1706,7 @@ def test_unsafe_anchor_permissions_are_rejected(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX symlink checks required")
 def test_symlink_anchor_is_rejected(tmp_path: Path) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     store = LocalVerificationRunStore(artifacts)
     store.create(creation)
@@ -1618,7 +1725,7 @@ def test_symlink_anchor_is_rejected(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX hard-link checks required")
 def test_hard_linked_anchor_is_rejected(tmp_path: Path) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     store = LocalVerificationRunStore(artifacts)
     store.create(creation)
@@ -1632,7 +1739,7 @@ def test_hard_linked_anchor_is_rejected(tmp_path: Path) -> None:
 
 
 def test_completed_run_cannot_be_refinalized_as_failed(tmp_path: Path) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     store = LocalVerificationRunStore(artifacts)
     evidence = _successful_evidence(artifacts, creation)
@@ -1658,7 +1765,7 @@ def test_completed_run_cannot_be_refinalized_as_failed(tmp_path: Path) -> None:
 def test_run_id_with_control_characters_is_rejected_at_store_boundary(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts, run_id="unsafe\nrun")
     store = LocalVerificationRunStore(artifacts)
 
@@ -1669,7 +1776,7 @@ def test_run_id_with_control_characters_is_rejected_at_store_boundary(
 def test_completed_finalization_reconciles_in_memory_evidence_members(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     store = LocalVerificationRunStore(artifacts)
     evidence = _successful_evidence(artifacts, creation)
@@ -1703,7 +1810,7 @@ def test_completed_finalization_reconciles_in_memory_evidence_members(
 def test_completed_finalization_rejects_base_candidate_execution_swap(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
     forged = _rebuild_evidence(
@@ -1727,7 +1834,7 @@ def test_completed_finalization_rejects_base_candidate_execution_swap(
 def test_completed_finalization_rejects_same_version_with_different_sandbox_limits(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
     original = evidence.test_executions[0]
@@ -1772,7 +1879,7 @@ def test_completed_finalization_recomputes_execution_identity_hashes(
     tmp_path: Path,
     forged_hash: str,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
     original = evidence.test_executions[0]
@@ -1809,7 +1916,7 @@ def test_completed_finalization_recomputes_execution_identity_hashes(
 def test_completed_finalization_rejects_cross_namespace_child_id_collision(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
     original = evidence.test_executions[0]
@@ -1842,7 +1949,7 @@ def test_completed_finalization_rejects_cross_namespace_child_id_collision(
 def test_completed_finalization_rejects_same_version_with_different_export_limits(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
     candidate_export = evidence.workspace_exports[1]
@@ -1885,7 +1992,7 @@ def test_completed_finalization_rejects_same_version_with_different_export_limit
 def test_workspace_manifest_policy_cap_is_checked_before_blob_parse(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
     base_export = evidence.workspace_exports[0]
@@ -1933,7 +2040,7 @@ def test_workspace_manifest_policy_cap_is_checked_before_blob_parse(
 def test_unsafe_workspace_manifest_validation_is_wrapped_at_store_boundary(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
     unsafe_payload = {
@@ -2000,7 +2107,7 @@ def test_unsafe_workspace_manifest_validation_is_wrapped_at_store_boundary(
 def test_parser_configuration_hash_is_recomputed_before_graph_acceptance(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
     original = evidence.test_executions[0]
@@ -2049,7 +2156,7 @@ def test_completed_finalization_revalidates_acquisition_identity_and_policy(
     tmp_path: Path,
     alteration: str,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
     metadata_reference = evidence.acquisition_metadata_record
@@ -2120,7 +2227,7 @@ def test_completed_finalization_revalidates_acquisition_identity_and_policy(
 def test_completed_finalization_revalidates_materialization_binding(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
     altered_materialization = WorkspaceMaterializationRecord.model_validate(
@@ -2149,7 +2256,7 @@ def test_completed_finalization_revalidates_materialization_binding(
 def test_completed_finalization_recomputes_workspace_export_aggregates(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
     base_export = evidence.workspace_exports[0]
@@ -2186,7 +2293,7 @@ def test_completed_finalization_reconciles_execution_command_and_timing(
     tmp_path: Path,
     alteration: str,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
     original = evidence.test_executions[0]
@@ -2234,7 +2341,7 @@ def test_completed_finalization_reconciles_junit_and_parser_warnings(
     execution_updates: dict[str, object],
     message: str,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
     original = evidence.test_executions[0]
@@ -2265,7 +2372,7 @@ def test_completed_finalization_reconciles_junit_and_parser_warnings(
 def test_completed_finalization_rejects_removed_workspace_after_unverified_cleanup(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
     original = evidence.test_executions[0]
@@ -2304,7 +2411,7 @@ def test_completed_finalization_rejects_removed_workspace_after_unverified_clean
 def test_failed_finalization_requires_unverified_cleanup_recorder_warning(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
     original = evidence.test_executions[0]
@@ -2364,7 +2471,7 @@ def test_failed_finalization_requires_unverified_cleanup_recorder_warning(
 def test_completed_finalization_rejects_spurious_unverified_cleanup_warning(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
     original = evidence.test_executions[0]
@@ -2398,7 +2505,7 @@ def test_completed_finalization_rejects_spurious_unverified_cleanup_warning(
 def test_completed_finalization_rejects_missing_transitive_manifest(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
     store = LocalVerificationRunStore(artifacts)
@@ -2416,7 +2523,7 @@ def test_completed_finalization_rejects_missing_transitive_manifest(
 
 
 def test_failure_root_kind_must_match_outer_failure(tmp_path: Path) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
     store = LocalVerificationRunStore(artifacts)
@@ -2480,7 +2587,7 @@ def test_terminal_timing_is_strictly_validated_before_finalization(
     ended_at: datetime,
     duration: int,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     store = LocalVerificationRunStore(artifacts)
     store.create(creation)
@@ -2497,7 +2604,7 @@ def test_terminal_timing_is_strictly_validated_before_finalization(
 
 
 def test_terminal_time_cannot_precede_reachable_child_evidence(tmp_path: Path) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
     store = LocalVerificationRunStore(artifacts)
@@ -2514,7 +2621,7 @@ def test_terminal_time_cannot_precede_reachable_child_evidence(tmp_path: Path) -
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX FIFO checks required")
 def test_fifo_anchor_is_rejected_without_blocking(tmp_path: Path) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     store = LocalVerificationRunStore(artifacts)
     store.create(creation)
@@ -2533,7 +2640,7 @@ def test_duplicate_json_key_and_oversized_anchor_are_rejected(tmp_path: Path) ->
         ("duplicate-anchor", b'{"schema_version":"1","schema_version":"1"}', "strict JSON"),
         ("oversized-anchor", b"x" * (256 * 1024 + 1), "exceeds"),
     ):
-        artifacts = LocalArtifactStore(tmp_path / run_id)
+        artifacts = LocalArtifactStore(tmp_path / run_id, writable=True)
         creation = _creation(artifacts, run_id=run_id)
         store = LocalVerificationRunStore(artifacts)
         store.create(creation)
@@ -2546,7 +2653,7 @@ def test_duplicate_json_key_and_oversized_anchor_are_rejected(tmp_path: Path) ->
 
 
 def test_existing_anchor_cannot_be_replaced_with_other_content(tmp_path: Path) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     store = LocalVerificationRunStore(artifacts)
     store.create(creation)
@@ -2560,7 +2667,7 @@ def test_existing_anchor_cannot_be_replaced_with_other_content(tmp_path: Path) -
 
 
 def test_oversized_index_record_is_rejected_before_read(tmp_path: Path) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
     oversized_reference = evidence.batch_record.model_copy(
@@ -2594,7 +2701,7 @@ def test_oversized_index_record_is_rejected_before_read(tmp_path: Path) -> None:
 def test_index_reference_producer_and_declared_kind_are_validated(
     tmp_path: Path,
 ) -> None:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     creation = _creation(artifacts)
     evidence = _successful_evidence(artifacts, creation)
     store = LocalVerificationRunStore(artifacts)
@@ -2632,7 +2739,7 @@ def test_index_reference_producer_and_declared_kind_are_validated(
 
 
 def test_invalid_unicode_surrogate_run_id_is_rejected(tmp_path: Path) -> None:
-    store = LocalVerificationRunStore(LocalArtifactStore(tmp_path / "artifacts"))
+    store = LocalVerificationRunStore(LocalArtifactStore(tmp_path / "artifacts", writable=True))
 
     with pytest.raises(ValueError, match="valid UTF-8"):
         store.load("\ud800")

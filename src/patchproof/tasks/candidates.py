@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import stat
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -82,6 +83,33 @@ def ingest_patch_candidate(
         raise TypeError("path must be a pathlib.Path")
     _validate_max_bytes(max_bytes)
     _validate_task_identity(task)
+    operation = ExitStack()
+    try:
+        operation.enter_context(store.writer_operation())
+    except ArtefactStoreError as error:
+        raise CandidateIngestionError(
+            "patch candidate ingestion requires active artefact-root writer authority"
+        ) from error
+    with operation:
+        return _ingest_with_writer(
+            path,
+            task=task,
+            store=store,
+            recorded_at=recorded_at,
+            importer_version=importer_version,
+            max_bytes=max_bytes,
+        )
+
+
+def _ingest_with_writer(
+    path: Path,
+    *,
+    task: LoadedTaskManifest,
+    store: LocalArtifactStore,
+    recorded_at: datetime,
+    importer_version: str,
+    max_bytes: int,
+) -> IngestedPatchCandidate:
 
     patch_bytes = _read_bounded_regular_file(path, max_bytes=max_bytes)
     patch_hash = sha256_digest(patch_bytes)

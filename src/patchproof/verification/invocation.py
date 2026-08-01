@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -94,6 +95,10 @@ class AcquisitionDestinationProvider(Protocol):
 
 class VerificationRunStore(Protocol):
     """Lifecycle operations required by the invocation service."""
+
+    def writer_operation(self) -> AbstractContextManager[None]: ...
+
+    def assert_writer(self) -> None: ...
 
     def create_new(self, creation: VerificationRunCreation) -> StoredVerificationRun: ...
 
@@ -265,9 +270,32 @@ class VerificationInvocation:
         """
 
         self._preflight(creation=creation, task=task, candidate=candidate)
-        run_id = creation.verification_run.verification_run_id
-        started_ns = self._monotonic_ns()
+        operation = ExitStack()
         try:
+            operation.enter_context(self._runs.writer_operation())
+        except Exception as error:
+            run_id = creation.verification_run.verification_run_id
+            raise VerificationInvocationStartError(
+                f"could not durably start verification run {run_id!r}"
+            ) from error
+        with operation:
+            return self._invoke_with_writer(
+                creation=creation,
+                task=task,
+                candidate=candidate,
+            )
+
+    def _invoke_with_writer(
+        self,
+        *,
+        creation: VerificationRunCreation,
+        task: LoadedTaskManifest,
+        candidate: PatchCandidate,
+    ) -> VerificationInvocationOutcome:
+        run_id = creation.verification_run.verification_run_id
+        try:
+            self._runs.assert_writer()
+            started_ns = self._monotonic_ns()
             self._runs.create_new(creation)
             started = self._runs.load(run_id)
             if not _validate_running_bundle(stored=started, creation=creation):

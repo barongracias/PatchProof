@@ -180,7 +180,7 @@ def _junit(*, failures: int = 0, errors: int = 0) -> bytes:
 
 
 def test_records_raw_evidence_and_complete_passing_junit(tmp_path: Path) -> None:
-    store = LocalArtifactStore(tmp_path / "artifacts")
+    store = LocalArtifactStore(tmp_path / "artifacts", writable=True)
 
     recorded = record_docker_test_execution(
         store=store,
@@ -221,7 +221,7 @@ def test_records_raw_evidence_and_complete_passing_junit(tmp_path: Path) -> None
 def test_recorder_rejects_validation_bypassing_docker_limitation_set(
     tmp_path: Path,
 ) -> None:
-    store = LocalArtifactStore(tmp_path / "artifacts")
+    store = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     outcome = _outcome()
     object.__setattr__(
         outcome,
@@ -248,7 +248,7 @@ def test_recorder_strictly_revalidates_the_complete_docker_outcome_before_writes
     tmp_path: Path,
     mutation: str,
 ) -> None:
-    store = LocalArtifactStore(tmp_path / "artifacts")
+    store = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     outcome = _outcome()
     if mutation == "cleanup":
         object.__setattr__(outcome.cleanup, "attempted", False)
@@ -289,7 +289,7 @@ def test_semantics_come_only_from_validated_junit(
     expected: ResultStatus,
 ) -> None:
     recorded = record_docker_test_execution(
-        store=LocalArtifactStore(tmp_path / "artifacts"),
+        store=LocalArtifactStore(tmp_path / "artifacts", writable=True),
         context=_context(),
         outcome=_outcome(exit_code=exit_code),
         junit_xml=junit,
@@ -308,7 +308,7 @@ def test_all_skipped_junit_is_complete_but_inconclusive(tmp_path: Path) -> None:
     )
 
     recorded = record_docker_test_execution(
-        store=LocalArtifactStore(tmp_path / "artifacts"),
+        store=LocalArtifactStore(tmp_path / "artifacts", writable=True),
         context=_context(),
         outcome=_outcome(exit_code=0),
         junit_xml=junit,
@@ -322,19 +322,19 @@ def test_all_skipped_junit_is_complete_but_inconclusive(tmp_path: Path) -> None:
 
 def test_behavioral_runtime_and_parser_inputs_change_record_identities(tmp_path: Path) -> None:
     base = record_docker_test_execution(
-        store=LocalArtifactStore(tmp_path / "base"),
+        store=LocalArtifactStore(tmp_path / "base", writable=True),
         context=_context(),
         outcome=_outcome(),
         junit_xml=_junit(),
     )
     different_runtime = record_docker_test_execution(
-        store=LocalArtifactStore(tmp_path / "runtime"),
+        store=LocalArtifactStore(tmp_path / "runtime", writable=True),
         context=replace(_context(), run_as_uid=1001),
         outcome=_outcome(),
         junit_xml=_junit(),
     )
     different_definition = record_docker_test_execution(
-        store=LocalArtifactStore(tmp_path / "definition"),
+        store=LocalArtifactStore(tmp_path / "definition", writable=True),
         context=replace(
             _context(),
             logical_cwd="tests",
@@ -399,7 +399,7 @@ def test_infrastructure_outcomes_do_not_become_patch_test_failures(
     )
 
     recorded = record_docker_test_execution(
-        store=LocalArtifactStore(tmp_path / "artifacts"),
+        store=LocalArtifactStore(tmp_path / "artifacts", writable=True),
         context=_context(),
         outcome=outcome,
         junit_xml=None,
@@ -415,7 +415,7 @@ def test_unverified_cleanup_is_recorded_without_rewriting_primary_test_evidence(
     tmp_path: Path,
 ) -> None:
     recorded = record_docker_test_execution(
-        store=LocalArtifactStore(tmp_path / "artifacts"),
+        store=LocalArtifactStore(tmp_path / "artifacts", writable=True),
         context=_context(),
         outcome=_outcome(exit_code=0, cleanup_succeeded=False),
         junit_xml=_junit(),
@@ -434,7 +434,7 @@ def test_unknown_command_start_is_preserved_as_timed_sandbox_error(
 ) -> None:
     detail = "container state inspection failed"
     recorded = record_docker_test_execution(
-        store=LocalArtifactStore(tmp_path / "artifacts"),
+        store=LocalArtifactStore(tmp_path / "artifacts", writable=True),
         context=_context(),
         outcome=_outcome(
             DockerTerminalReason.CLIENT_ERROR,
@@ -480,7 +480,7 @@ def test_abnormal_execution_persists_only_typed_summary(
 ) -> None:
     started = reason is not DockerTerminalReason.IMAGE_UNAVAILABLE
     recorded = record_docker_test_execution(
-        store=LocalArtifactStore(tmp_path / "artifacts"),
+        store=LocalArtifactStore(tmp_path / "artifacts", writable=True),
         context=_context(),
         outcome=_outcome(
             reason,
@@ -577,7 +577,7 @@ def test_recording_rejects_oversized_retained_streams_before_persistence(
 
     with pytest.raises(ValueError, match="retained stdout"):
         record_docker_test_execution(
-            store=LocalArtifactStore(tmp_path / "artifacts"),
+            store=LocalArtifactStore(tmp_path / "artifacts", writable=True),
             context=bounded_context,
             outcome=_outcome(stdout=_stream(b"12345")),
             junit_xml=None,
@@ -589,7 +589,7 @@ def test_oversized_junit_is_not_persisted_or_hashed(
 ) -> None:
     context = replace(_context(), junit_limits=PytestJUnitLimits(max_bytes=4))
     recorded = record_docker_test_execution(
-        store=LocalArtifactStore(tmp_path / "artifacts"),
+        store=LocalArtifactStore(tmp_path / "artifacts", writable=True),
         context=context,
         outcome=_outcome(),
         junit_xml=b"12345",

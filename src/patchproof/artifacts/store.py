@@ -6,11 +6,20 @@ import hashlib
 import os
 import stat
 import tempfile
-from contextlib import suppress
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
+from types import TracebackType
 
 from pydantic import ValidationError
 
+from patchproof.artifacts._errors import (
+    ArtefactStoreCoordinationError,
+    ArtefactStoreError,
+    ArtefactStoreReadOnlyError,
+)
+from patchproof.artifacts.coordination import LocalArtifactRootWriterLease
 from patchproof.artifacts.models import ArtifactReference
 
 _DIRECTORY_MODE = 0o700
@@ -18,37 +27,168 @@ _BLOB_MODE = 0o600
 _READ_CHUNK_BYTES = 64 * 1024
 
 
-class ArtefactStoreError(RuntimeError):
-    """Raised when local artefact storage or integrity validation fails."""
-
-
 class LocalArtifactStore:
     """Store immutable blobs below one owner-controlled local directory.
 
-    Phase 1 currently permits one active control-plane process per store root.
-    Cross-process coordination and stale-publisher recovery remain part of Q-008.
+    Writable handles hold one fail-fast process lease for their complete lifetime.
+    Read-only handles require an existing layout, never acquire the writer lease,
+    and cannot publish blobs. Stale-run repair remains separate from coordination.
     """
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, writable: bool) -> None:
+        if not isinstance(writable, bool):
+            raise TypeError("writable must be a bool")
+        self._operation_lock = threading.RLock()
+        self._active_operations = 0
         self._root = Path(os.path.abspath(root.expanduser()))
+        self._writer_lease: LocalArtifactRootWriterLease | None = None
+        self._closed = False
+        self._entered = False
+        self._writable_requested = writable
         if self._root == Path(self._root.anchor):
             raise ArtefactStoreError("artefact store root must not be a filesystem root")
 
-        self._ensure_owner_directory(self._root, label="artefact store root")
+        if writable:
+            self._ensure_owner_directory(self._root, label="artefact store root")
+        else:
+            self._reject_symlink_components(self._root)
         self._root_identity = self._directory_identity(
             self._root,
             label="artefact store root",
         )
 
         self._blobs = self._root / "blobs"
-        self._ensure_owner_directory(self._blobs, label="blob directory")
-        self._blobs_identity = self._directory_identity(self._blobs, label="blob directory")
+        if writable:
+            lease = LocalArtifactRootWriterLease.acquire(self._root)
+            try:
+                self._ensure_owner_directory(self._blobs, label="blob directory")
+                self._blobs_identity = self._directory_identity(
+                    self._blobs,
+                    label="blob directory",
+                )
+            except BaseException:
+                with suppress(ArtefactStoreError):
+                    lease.close()
+                raise
+            self._writer_lease = lease
+        else:
+            self._reject_symlink_components(self._blobs)
+            self._blobs_identity = self._directory_identity(
+                self._blobs,
+                label="blob directory",
+            )
 
     @property
     def root(self) -> Path:
         """Return the absolute store root selected at construction."""
 
         return self._root
+
+    @property
+    def writable(self) -> bool:
+        """Whether this open handle was configured as the writable session."""
+
+        with self._operation_lock:
+            return not self._closed and self._writable_requested
+
+    @property
+    def closed(self) -> bool:
+        """Whether this local handle has ended its read or write session."""
+
+        with self._operation_lock:
+            return self._closed
+
+    def assert_writer(self) -> None:
+        """Fail closed unless this handle retains authority for the exact root."""
+
+        with self._operation_lock:
+            self._assert_writer_unlocked()
+
+    @contextmanager
+    def read_operation(self) -> Iterator[None]:
+        """Keep this handle open for one complete integrity-validating read."""
+
+        with self._operation_lock:
+            self._assert_open()
+            self._active_operations += 1
+            try:
+                yield
+            finally:
+                self._active_operations -= 1
+
+    @contextmanager
+    def writer_operation(self) -> Iterator[None]:
+        """Retain exclusive writer authority for one complete effectful operation."""
+
+        with self._operation_lock:
+            self._assert_writer_unlocked()
+            self._active_operations += 1
+            try:
+                yield
+            finally:
+                self._active_operations -= 1
+
+    def _assert_writer_unlocked(self) -> None:
+        self._assert_open()
+        lease = self._writer_lease
+        if lease is None:
+            raise ArtefactStoreReadOnlyError(
+                "artefact store is not backed by an active writer lease"
+            )
+        lease.assert_authorizes(self._root)
+
+    def close(self) -> None:
+        """End this handle and release writer authority when present."""
+
+        with self._operation_lock:
+            if self._closed:
+                return
+            if self._active_operations:
+                raise ArtefactStoreCoordinationError(
+                    "artefact store cannot close from inside an active operation"
+                )
+            self._closed = True
+            self._entered = False
+            lease = self._writer_lease
+            if lease is None:
+                return
+            self._writer_lease = None
+            lease.close()
+
+    def __enter__(self) -> LocalArtifactStore:
+        with self._operation_lock:
+            self._assert_open()
+            if self._entered:
+                raise ArtefactStoreCoordinationError(
+                    "artefact store handle does not support nested context entry"
+                )
+            if self._writable_requested:
+                self._assert_writer_unlocked()
+            self._entered = True
+            return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        del exc_type, traceback
+        try:
+            self.close()
+        except ArtefactStoreError as close_error:
+            if exc_value is None:
+                raise
+            exc_value.add_note(
+                f"artefact-store context close also failed ({type(close_error).__name__})"
+            )
+
+    def __del__(self) -> None:
+        lease = getattr(self, "_writer_lease", None)
+        if lease is not None:
+            self._writer_lease = None
+            with suppress(ArtefactStoreError):
+                lease.close()
 
     def put(
         self,
@@ -63,6 +203,22 @@ class LocalArtifactStore:
         if not isinstance(data, bytes):
             raise TypeError("artefact data must be bytes")
 
+        with self.writer_operation():
+            return self._put_with_writer(
+                data,
+                media_type=media_type,
+                producer=producer,
+                logical_name=logical_name,
+            )
+
+    def _put_with_writer(
+        self,
+        data: bytes,
+        *,
+        media_type: str,
+        producer: str,
+        logical_name: str,
+    ) -> ArtifactReference:
         self._validate_store_directories()
         digest_hex = hashlib.sha256(data).hexdigest()
         blob_path = self._blobs / digest_hex
@@ -94,6 +250,15 @@ class LocalArtifactStore:
     def read(self, reference: ArtifactReference, *, max_bytes: int) -> bytes:
         """Read and verify a referenced blob without exceeding ``max_bytes``."""
 
+        with self.read_operation():
+            return self._read_during_operation(reference, max_bytes=max_bytes)
+
+    def _read_during_operation(
+        self,
+        reference: ArtifactReference,
+        *,
+        max_bytes: int,
+    ) -> bytes:
         if not isinstance(reference, ArtifactReference):
             raise TypeError("reference must be an ArtifactReference")
         if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
@@ -319,11 +484,16 @@ class LocalArtifactStore:
                 )
 
     def _validate_store_directories(self) -> None:
+        self._assert_open()
         self._reject_symlink_components(self._root)
         if self._directory_identity(self._root, label="artefact store root") != self._root_identity:
             raise ArtefactStoreError("artefact store root changed after initialisation")
         if self._directory_identity(self._blobs, label="blob directory") != self._blobs_identity:
             raise ArtefactStoreError("blob directory changed after initialisation")
+
+    def _assert_open(self) -> None:
+        if self._closed:
+            raise ArtefactStoreCoordinationError("artefact store handle is closed")
 
     @classmethod
     def _ensure_owner_directory(cls, path: Path, *, label: str) -> None:

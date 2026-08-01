@@ -4,7 +4,8 @@ Status: accepted architecture for the Python/pytest MVP. This document is the
 source of truth for component boundaries. A deterministic Phase 1 slice now
 implements repository acquisition, exact base/candidate materialisation,
 tracked-content export, constrained local-Docker execution, and pytest JUnit
-evidence recording plus bounded known-run lifecycle persistence. The broader
+evidence recording plus bounded known-run lifecycle persistence. Local artefact access now has
+explicit root-exclusive writer and lock-free read-only sessions. The broader
 context, verifier, risk, and report pipeline is
 still proposed; this document must not be read as evidence that those components
 or a complete end-to-end CLI are implemented.
@@ -189,11 +190,27 @@ never passed to the runner; its bounded
 attempt and cleanup disposition are wrapped in a run-bound acquisition-failure root. Patch,
 materialisation, original-test, and unexpected boundary failures keep distinct lifecycle kinds.
 An interruption during acquisition may instead leave a running start plus an unrooted partial
-destination. A secondary cleanup kind and retained execution-workspace or control-workspace cleanup
-authority are propagated only as runtime context on the invocation outcome or terminal exception.
-Those objects can contain host paths and service capability and never enter persisted evidence;
-host-path-free durable cleanup-failure evidence and an authorised retry/reaper owner are not yet
-composed.
+destination. Host-path-free durable cleanup-failure evidence and an authorised retry/reaper owner
+are not yet composed.
+
+`LocalArtifactStore` requires an explicit mode. A writable session validates or creates its
+owner-only layout, then holds a fail-fast POSIX non-blocking exclusive `flock` on the validated root
+directory descriptor for its entire lifetime. Candidate ingestion, run creation/finalisation, and
+original-test evidence writes reassert that authority before effects. A read-only session requires
+the layout to exist, creates nothing, takes no lock, and can inspect stable published state while a
+writer is active. It fails closed on a transient anchor-publication or integrity anomaly rather than
+waiting or inventing state.
+Effectful store, ingestion, run-store, original-test, and invocation operations retain the session
+authority through their complete boundary; close waits for in-flight operations and cannot release
+the lease during publication or execution.
+Normal close or process crash/exit releases the kernel lock after the last inherited descriptor
+closes; close-on-exec and rejection of fork-inherited use reduce accidental retention. This is
+single-writer coordination, not recovery, authentication, shared-writer scheduling, or protection
+from a malicious same-UID process.
+
+Writable use requires a reliable local filesystem with native directory-`flock` semantics. This
+slice is measured on macOS; local Linux is the intended counterpart but remains unmeasured, and
+network, FUSE, and other user-space filesystems are unsupported.
 
 The factory binds a caller-asserted clean verifier source revision,
 canonical runner-owned configuration, task revision, candidate, image digest,
@@ -212,7 +229,8 @@ has been measured against a locally available pinned image.
 
 ## High-level execution sequence
 
-1. **Ingest and freeze inputs.** Validate the task manifest, resolve the base
+1. **Ingest and freeze inputs.** Hold one writable artefact-root session before persisted input or
+   run-state mutation. Validate the task manifest, resolve the base
    commit, retain and hash the exact candidate bytes, record the issue verbatim, hash all
    inputs, capture the verifier configuration, derive its versioned hash and the
    wider verification-input hash, and create an invocation-specific
@@ -305,7 +323,7 @@ provider implementation.
 
 | Package | Owns | Must not own |
 |---|---|---|
-| `artifacts` | Immutable content-addressed blobs, validated logical references, local integrity checks | Task semantics, report claims, untrusted archive extraction by default |
+| `artifacts` | Immutable content-addressed blobs, validated logical references, local integrity checks, explicit local read/write sessions | Task semantics, report claims, untrusted archive extraction by default |
 | `tasks` | Manifest validation, repository coordinates, input hashing, task provenance | Checkout side effects, agent calls, risk decisions |
 | `sandbox` | Acquisition, control/execution workspace lifecycle, patch application, container invocation, limits, command results | Behavioural interpretation, report prose, provider APIs |
 | `context` | Diff-aware repository indexing, bounded context bundles, source references | Hidden benchmark data, patch modification, final risk policy |
@@ -381,6 +399,12 @@ artefacts/
   verification-runs/<sha256-of-run-id>/final.json  # only after orderly finalisation
 ```
 
+Opening the local store is an explicit session boundary. Writable mode holds one non-blocking
+root-directory `flock` until close and every mutation retains live authority through its full
+operation. Read-only mode requires this layout to exist, never creates directories or blobs, and
+remains lock-free for concurrent inspection. The lease is runtime coordination only; it adds no
+persisted record or schema.
+
 The anchors refer to canonical construction, root-manifest, and lifecycle records
 in `blobs/`. The root manifest lists construction references, one optional
 `original_test_batch`, `original_test_attempt`, or `repository_acquisition_failure` root, and
@@ -406,8 +430,8 @@ record, exports, and executions. A typed failure carries the latest durable
 attempt index on a mid-batch or final-batch persistence failure; it is failed when
 fallback persistence succeeds and may otherwise be the preceding running or
 successful index. There is no process-crash resume, stale-running repair,
-cross-process discovery
-index, or shared-writer protocol yet. The separate run store can bind that known
+cross-process discovery index, or shared-writer protocol. The exclusive local writer session only
+enforces the supported one-writer model. The separate run store can bind that known
 index into one orderly failed transition. Acquisition
 command evidence stores stream digests and sizes rather than placing raw Git
 streams in the artefact store. Cleanup status is independent of the primary process
@@ -417,8 +441,8 @@ a runtime-only workspace lease so the caller can retry bounded removal after
 independently establishing container absence; that lease and its host path never
 enter persisted evidence. Control-workspace release failure similarly retains a
 runtime-only `RetainedControlWorkspaces` handle containing the materializer/pair
-release authority. Invocation exposes either handle only on its runtime outcome or
-terminal exception; neither handle nor its host paths are persistable evidence.
+release authority. `VerificationInvocation` exposes either handle only on runtime outcomes or
+terminal exceptions; neither handle nor its host paths are persisted.
 
 The runner-owned `OriginalTestHarnessConfiguration` is strict and immutable, with
 no dedicated host-path, socket, environment, or credential fields. Its bounded
@@ -449,16 +473,15 @@ The store validates recorded policy evidence where it is reachable, but cannot
 turn caller assertions or missing producer fields into observed provenance.
 
 `LocalVerificationRunStore.create_new` rejects every existing start anchor, preventing accidental
-replay of a known invocation while resume semantics remain undefined. This is not cross-process
-locking: `LocalArtifactStore` and `LocalVerificationRunStore` support one active
-control-plane process per store root, and callers must serialize access. Start and
+replay of a known invocation while resume semantics remain undefined. That replay check is distinct
+from the surrounding writable `LocalArtifactStore` session, which serializes cooperating
+control-plane writers for the whole root on a fail-fast basis. Start and
 final anchors use owner-only directories/files, no-follow bounded reads,
 content-addressed child records, fsync, and atomic no-replace publication. They
 prevent a torn orderly commit but are not a shared-writer, authentication, or
 process-crash recovery protocol. Once start publication has returned, a later
 crash before `final.json` leaves a running start record with no automatic
-stale-run repair. Parallel experiment
-execution must not use one root until Q-008 defines and tests coordination.
+stale-run repair. Parallel writers cannot share one root; read-only inspection can.
 
 ## Local and future managed execution
 

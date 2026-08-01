@@ -3,7 +3,8 @@
 Status: accepted threat model and MVP controls. The current Phase 1 increment
 implements a substantial deterministic subset for bounded trusted processes, Git
 acquisition and workspaces, tracked-content export, local-Docker lifecycle, and
-pytest evidence capture. This document still describes minimum requirements, not
+pytest evidence capture, plus fail-fast local artefact-root writer coordination. This document still
+describes minimum requirements, not
 a claim that every control is implemented. No live Docker container execution has
 yet been measured against an approved locally available pinned image.
 
@@ -11,10 +12,11 @@ The bounded verification-run store uses owner-only directories and anchors,
 no-follow size-limited reads, immutable content-addressed child records, canonical
 duplicate-key-safe JSON, fsync, and atomic no-replace start/final publication.
 Those controls protect orderly local integrity against torn writes and accidental
-replacement. They do not authenticate evidence, defend against a malicious
-same-UID host process, coordinate multiple control-plane writers, or recover a run
-after process failure. Interruption between no-replace link publication and
-pending-link cleanup can leave an anchor deliberately unreadable because of its
+replacement. An explicit writable artefact-store session now excludes another cooperating writer
+for the same root on a fail-fast basis, while read-only sessions remain concurrent. These controls
+do not authenticate evidence, defend against a malicious same-UID host process, support shared
+writers, or recover a run after process failure. Interruption between no-replace link publication
+and pending-link cleanup can leave an anchor deliberately unreadable because of its
 extra hard link; no automatic repair currently decides that state is safe.
 
 ## Security position
@@ -147,6 +149,25 @@ Trusted artefact and temporary-run roots are owner-controlled real directories,
 created with mode `0700` on POSIX, and must not be symlinks or traverse
 repository-controlled symlink components. Existing paths with unsafe ownership,
 type, or group/other permissions fail preflight rather than being followed.
+
+Local artefact-store mode is explicit. Writable mode opens the validated root directory with
+no-follow, non-blocking, close-on-exec flags and holds a fail-fast POSIX exclusive `flock` on that
+descriptor until close. Mutating store, ingestion, runner, invocation, and run-store boundaries
+retain the exact root authority through their complete effects; concurrent close waits for these
+operation borrows rather than releasing the lock mid-publication. Read-only mode requires the root
+and blob layout to exist, never creates them, and takes no lock. No PID file, age heuristic, or
+stale-lock deletion
+is used; normal close or process crash/exit releases the kernel lock only after the last inherited
+descriptor closes. The descriptor is non-inheritable across `exec`, and a forked process is rejected
+if it tries to use the parent lease. Advisory locking coordinates cooperating PatchProof processes
+only and does not stop a malicious same-UID process from mutating the store or otherwise
+interfering.
+
+Writable roots require native directory-`flock` semantics on a reliable local filesystem. This
+slice is measured on macOS; local Linux remains intended but unmeasured. Network, FUSE, and other
+user-space filesystems are unsupported. Direct raw host `fork` while a writer is live is unsupported
+because a child can retain the inherited descriptor until close or exit even though it cannot use
+the authority. Set-ID writer execution is rejected.
 
 The implemented local candidate ingester accepts only one explicit regular file. It uses
 `lstat`, requests `O_NOFOLLOW` and `O_NONBLOCK` where the platform provides them,
@@ -416,7 +437,8 @@ needed to retry bounded removal after an independent container-absence decision;
 the lease and host path are not persisted. No automatic reaper currently supplies
 that absence decision.
 
-The injected `VerificationInvocation` establishes its durable start before acquisition and
+The injected `VerificationInvocation` first requires active artefact-root writer authority, then
+establishes its durable start before acquisition and
 preflights every declared command before network access. It never sends a failed acquisition to the
 runner. Instead it persists the host-path-free failed attempt and cleanup disposition under a
 run-bound wrapper, then finalizes with `repository_acquisition_failed`. Original-test errors carry
@@ -568,8 +590,8 @@ external publication or continued execution requires review.
 - Docker cleanup covers the active invocation but has no crash orphan reaper, and
   bounded filesystem cleanup can leave quarantined or unusable paths rather than
   deleting an identity it can no longer prove.
-- The application service has no outer run/phase deadline, cancellation finalizer, exclusive
-  cross-process store lock, successful-acquisition lease/release policy, host-path-free durable
+- The application service has no outer run/phase deadline, cancellation finalizer,
+  successful-acquisition lease/release policy, host-path-free durable
   evidence for secondary cleanup failures, or authorised runtime retry/reaper owner for retained
   resources. It remains an injected internal boundary rather than a generally safe public execution
   command.

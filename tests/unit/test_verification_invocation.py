@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from contextlib import AbstractContextManager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -173,6 +174,12 @@ class _CompletingStore:
         self.failed_calls = 0
         self.completed_run: StoredVerificationRun | None = None
 
+    def assert_writer(self) -> None:
+        self.store.assert_writer()
+
+    def writer_operation(self) -> AbstractContextManager[None]:
+        return self.store.writer_operation()
+
     def create_new(self, creation: VerificationRunCreation) -> StoredVerificationRun:
         return self.store.create_new(creation)
 
@@ -315,7 +322,7 @@ def _inputs(
     PatchCandidate,
     VerificationRunCreation,
 ]:
-    artifacts = LocalArtifactStore(tmp_path / "artifacts")
+    artifacts = LocalArtifactStore(tmp_path / "artifacts", writable=True)
     provenance = SourceProvenance(
         source_name="fixture",
         source_record_id="task-1",
@@ -1088,6 +1095,52 @@ def test_preflight_mismatch_has_no_durable_or_runtime_side_effect(tmp_path: Path
     assert destination.calls == []
     with pytest.raises(Exception, match="does not have a durable start"):
         store.load(creation.verification_run.verification_run_id)
+
+
+def test_read_only_store_rejection_precedes_start_and_every_runtime_boundary(
+    tmp_path: Path,
+) -> None:
+    artifacts, task, candidate, creation = _inputs(tmp_path)
+    root = artifacts.root
+    LocalVerificationRunStore(artifacts)
+    artifacts.close()
+    read_only_runs = LocalVerificationRunStore(LocalArtifactStore(root, writable=False))
+    store = _CompletingStore(read_only_runs)
+    destination = _Destination(tmp_path / "repository.git")
+    acquirer = _Acquirer(_acquisition(task, tmp_path, succeeded=True))
+    runner = _Runner(cast(PairedOriginalTestEvidence, object()))
+    clock_calls = 0
+    monotonic_calls = 0
+
+    def clock() -> datetime:
+        nonlocal clock_calls
+        clock_calls += 1
+        return END
+
+    def monotonic_ns() -> int:
+        nonlocal monotonic_calls
+        monotonic_calls += 1
+        return 0
+
+    service = VerificationInvocation(
+        runs=store,
+        acquirer=acquirer,
+        original_tests=runner,
+        acquisition_destinations=destination,
+        clock=clock,
+        monotonic_ns=monotonic_ns,
+    )
+    runs_root = root / "verification-runs"
+    before = tuple(sorted(path.relative_to(root) for path in runs_root.rglob("*")))
+
+    with pytest.raises(VerificationInvocationStartError, match="could not durably start"):
+        service.invoke(creation=creation, task=task, candidate=candidate)
+
+    assert tuple(sorted(path.relative_to(root) for path in runs_root.rglob("*"))) == before == ()
+    assert destination.calls == []
+    assert acquirer.calls == runner.calls == 0
+    assert store.completed_calls == store.failed_calls == 0
+    assert clock_calls == monotonic_calls == 0
 
 
 def test_reusing_a_started_run_is_rejected_before_acquisition(tmp_path: Path) -> None:

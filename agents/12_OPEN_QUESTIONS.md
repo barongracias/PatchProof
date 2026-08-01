@@ -147,8 +147,10 @@ freezes the first task-input canonicalization and hashing algorithm.
 [ADR-022](13_DECISION_LOG.md#adr-022--bounded-local-verification-run-lifecycle-store)
 fixes a bounded known-run layout and one orderly terminal commit.
 [ADR-023](13_DECISION_LOG.md#adr-023--injected-invocation-before-public-execution-composition)
-adds the failed-acquisition root and its additive version-1 reader rule. Checkpointing,
-process-crash recovery, stale-running repair, retention operations, migrations,
+adds the failed-acquisition root and its additive version-1 reader rule.
+[ADR-024](13_DECISION_LOG.md#adr-024--explicit-local-artefact-root-writer-sessions)
+fixes the local single-writer/read-only session contract without changing persisted schemas.
+Checkpointing, process-crash recovery, stale-running repair, retention operations, migrations,
 shared-writer concurrency, discovery, complete transitive inventories, and the need
 for a SQLite index remain unresolved.
 
@@ -168,8 +170,20 @@ retention/migration, broader inventory, and optional-index layouts remain open.
 ADR-023 adds a third evidence-root kind, `repository_acquisition_failure`, and a fourth evidence-
 coverage value when the no-root state is counted. Its `repository-acquisition-failure-v1` wrapper
 binds the failed attempt and cleanup disposition to run/task/candidate/base/patch and repository-spec
-identities. `create_new` rejects replay of an existing start. Neither change supplies a writer lock,
-roots the canonical task/candidate input records, or defines successful repository-store retention.
+identities. `create_new` rejects replay of an existing start. Those ADR-023 changes do not
+themselves supply a writer lock, root the canonical task/candidate input records, or define
+successful repository-store retention.
+
+ADR-024 separately requires every local artefact-store handle to declare writable or read-only mode.
+A writable session holds one fail-fast POSIX non-blocking exclusive lock on the validated root
+directory descriptor until close; read-only sessions require existing layout, create nothing, and
+remain lock-free. Mutations assert the live authority before effects. This enforces the supported
+one-writer model but adds no record, PID/age heuristic, stale-lock deletion, recovery, shared-writer
+protocol, or same-UID security guarantee.
+Operation borrows retain authority through each complete effectful boundary and serialize close.
+Writable use requires reliable native directory-`flock` semantics on a local filesystem. The
+current measurement is macOS-only; local Linux remains intended but unmeasured, and network or
+user-space filesystem locking is unsupported.
 
 ADR-021 adds canonical runner-owned configuration and verification-input preimages
 plus a factory that derives both hashes and rejects raw-run use at the
@@ -177,7 +191,8 @@ plus a factory that derives both hashes and rejects raw-run use at the
 records before execution, reloads them by a known run ID, validates the
 identity-bearing original-test evidence graph when a durable root is supplied,
 and publishes exactly one orderly completed or failed final anchor. ADR-023 extends that validation
-to the run-bound failed-acquisition graph and supplies conservative known-run inspection. The
+to the run-bound failed-acquisition graph and supplies conservative known-run inspection. ADR-024
+serializes cooperating local writers and leaves inspection concurrent. The
 configuration still does not attest to
 policies hidden behind injected acquisition, workspace, cleanup, or Docker-control
 services when their records omit those facts. The store has no checkpoint,
@@ -189,7 +204,8 @@ therefore remains open.
 **Accepted boundary:** ADR-006 fixes local versioned files as canonical and permits
 only a rebuildable SQLite index; ADR-022 fixes the bounded start/final file schemas,
 layout, and atomic-write protocol; ADR-023 additively widens the version-1 root manifest with the
-failed-acquisition wrapper and specifies fail-closed older-reader behaviour. This question now
+failed-acquisition wrapper and specifies fail-closed older-reader behaviour; ADR-024 fixes explicit
+writable/read-only handles and the root-exclusive writer lease. This question now
 covers extension schemas and
 layouts for checkpoint/recovery, retention/migration, complete inventories, and
 whether the optional index is needed.
@@ -200,10 +216,9 @@ published result bundles remain usable without a service.
 append-only JSONL for event streams, and content-addressed files for patches, logs,
 reports, and large payloads. Use atomic local writes and manifest hashes. A local
 SQLite database may be a rebuildable query index, not the sole provenance source;
-no managed database is needed for the MVP. Until a coordination protocol is
-selected and tested, permit only one active control-plane process per artefact root
-and require callers to serialize store access; shared-writer and cross-process use
-is unsupported.
+no managed database is needed for the MVP. Permit one fail-fast writable session per artefact root
+and concurrent lock-free read-only sessions. Shared-writer scheduling is unsupported; recovery must
+not infer safety from a PID, age, or deleted lock path.
 
 **Evidence needed:** Representative trace/log sizes; crash and resume behavior;
 concurrent-run requirements; query patterns; migration prototype; hash and atomic-
@@ -402,11 +417,12 @@ components, but a public `patchproof verify` command would become the authority 
 host tools, Docker, storage coordination, cancellation, and runtime cleanup. A thin CLI cannot make
 missing policy or recovery semantics safe merely by selecting defaults.
 
-**Current default assumption:** Do not expose the execution command until a small versioned
-production profile supplies a canonical trusted-host allowlist and all acquisition/workspace/export/
-Docker/JUnit bounds; verifier-source and tool identities are observed by trusted collectors; the
-artefact root has an exclusive writer protocol; outer run/phase deadlines and signal cancellation
-have truthful terminal semantics; successful acquired stores have an explicit lease, retention,
+**Current default assumption:** ADR-024's exclusive local writer session satisfies the storage
+exclusion prerequisite, but do not expose the execution command until a small versioned production
+profile supplies a canonical trusted-host allowlist and all acquisition/workspace/export/Docker/
+JUnit bounds; verifier-source and tool identities are observed by trusted collectors; outer
+run/phase deadlines and signal cancellation have truthful terminal semantics; successful acquired
+stores have an explicit lease, retention,
 quarantine, and recovery owner; secondary cleanup failures have host-path-free durable evidence; and
 retained workspace/control handles remain runtime-only under an authorised reaper/retry owner. Keep
 `patchproof run inspect` read-only and
@@ -416,13 +432,17 @@ as hostile-code containment or a correctness verdict.
 
 **Current evidence:** Safe candidate ingestion, fresh-run rejection, pre-network command preflight,
 typed orderly finalization, failed-acquisition rooting, fail-after-publication reload, and
-conservative inspection have unit/adversarial coverage. There is no store lock, outer invocation
-deadline, cancellation finalizer, successful-acquisition cleanup lease, host-path-free durable
+conservative inspection have unit/adversarial coverage. Explicit writable/read-only store modes,
+fail-fast cross-process writer exclusion, post-close/process-exit reacquisition, close-on-exec,
+forked-process use rejection, mutation-authority checks, and concurrent read-only inspection have
+automated coverage. Deterministic threaded tests also prove that close cannot release writer
+authority during blob or start-anchor publication. There is no outer invocation deadline,
+signal cancellation finalizer, successful-acquisition cleanup lease, host-path-free durable
 secondary-cleanup failure record, authorised runtime cleanup owner, trusted source/tool collector,
 production HTTPS measurement, or approved live-Docker result.
 
-**Evidence needed:** Fault injection at every composition boundary and signal point; concurrent
-process tests; deadline tests that prove no live container/workspace deletion; acquisition-retention,
+**Evidence needed:** Fault injection at every remaining composition boundary and signal point;
+deadline tests that prove no live container/workspace deletion; acquisition-retention,
 interrupted-acquisition quarantine, host-path-free secondary-cleanup failure-evidence persistence,
 runtime-owner retry, and startup-recovery tests;
 reviewed default-policy identity; source/tool observation tests; and the

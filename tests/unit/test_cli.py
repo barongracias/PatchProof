@@ -333,7 +333,7 @@ def test_run_inspect_loads_the_configured_stores_and_returns_one_not_found_objec
     tmp_path: Path,
 ) -> None:
     artifact_dir = tmp_path / "artifacts"
-    artifacts = LocalArtifactStore(artifact_dir)
+    artifacts = LocalArtifactStore(artifact_dir, writable=True)
     LocalVerificationRunStore(artifacts)
     env_file = tmp_path / "trusted.env"
     env_file.write_text(

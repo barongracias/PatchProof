@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from patchproof.artifacts import LocalArtifactStore
 from patchproof.cli import doctor
 from patchproof.config import (
     DEFAULT_ARTIFACT_DIR,
@@ -248,6 +249,21 @@ def test_artifact_directory_is_created_owner_only(tmp_path: Path) -> None:
     assert (artifact_dir / "blobs").is_dir()
     if os.name == "posix":
         assert artifact_dir.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or not hasattr(os, "O_DIRECTORY"),
+    reason="exclusive writer coordination requires POSIX directory flock support",
+)
+def test_artifact_directory_reports_an_active_writer_distinctly(tmp_path: Path) -> None:
+    artifact_dir = tmp_path / "artifacts"
+
+    with LocalArtifactStore(artifact_dir, writable=True):
+        check = doctor._check_artifact_directory(artifact_dir)
+
+    assert check.passed is False
+    assert "writer lease is busy" in check.detail
+    assert "another PatchProof writer is active" in check.detail
 
 
 def test_artifact_directory_rejects_symlink(tmp_path: Path) -> None:

@@ -11,7 +11,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from patchproof.artifacts import ArtefactStoreError, LocalArtifactStore
+from patchproof.artifacts import ArtefactStoreBusyError, ArtefactStoreError, LocalArtifactStore
 from patchproof.config import ConfigurationError, Settings, load_settings
 from patchproof.sandbox.docker import LocalDockerClient
 from patchproof.sandbox.filesystem import (
@@ -217,9 +217,17 @@ def _check_runtime_directory(path: Path) -> DoctorCheck:
 
 def _check_artifact_directory(path: Path) -> DoctorCheck:
     try:
-        store = LocalArtifactStore(path)
-        with tempfile.NamedTemporaryFile(dir=store.root, prefix=".doctor-", delete=True):
+        with (
+            LocalArtifactStore(path, writable=True) as store,
+            tempfile.NamedTemporaryFile(dir=store.root, prefix=".doctor-", delete=True),
+        ):
             pass
+    except ArtefactStoreBusyError:
+        return DoctorCheck(
+            name="artifact directory",
+            passed=False,
+            detail=f"{path}: writer lease is busy; another PatchProof writer is active",
+        )
     except (ArtefactStoreError, OSError) as error:
         return DoctorCheck(
             name="artifact directory",

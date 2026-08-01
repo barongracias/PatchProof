@@ -11,7 +11,9 @@ The project is in **Phase 1: deterministic execution foundation**. Immutable tas
 validation/hashing, local content-addressed blobs, curated HTTPS Git acquisition, isolated exact
 patch application, tracked-content execution export, constrained local-Docker orchestration, bounded
 pytest JUnit parsing, a typed baseline/candidate evidence path, and bounded durable verification-run
-start/final records exist. Exact local patch ingestion now produces deterministic candidate
+start/final records exist. Local artefact handles now declare writable or read-only mode: one
+writable session holds a fail-fast root-exclusive POSIX lease, while read-only inspection remains
+lock-free. Exact local patch ingestion now produces deterministic candidate
 identities and canonical candidate records; an injected invocation service durably handles orderly
 acquisition/original-test terminal paths, including a run-bound failed-acquisition root; and
 `patchproof run inspect` provides a conservative
@@ -20,8 +22,9 @@ the full repeatability/adversarial exit gate remains open, production HTTPS acqu
 been exercised against a real remote in integration tests, and the opt-in live-Docker tests have not
 run because no approved digest-pinned fixture image is locally available. A public execution
 composition/`verify` command also remains blocked on reviewed production policy, source/tool
-collection, locking, outer deadlines/cancellation, runtime retention/recovery, host-path-free durable
-evidence for secondary cleanup failures, and an authorised runtime retry/reaper owner. Do not
+collection, outer deadlines/cancellation, stale-running repair, runtime retention/recovery,
+host-path-free durable evidence for secondary cleanup failures, and an authorised runtime
+retry/reaper owner. Do not
 mistake unit-tested interfaces or simulated daemon evidence for measured end-to-end capability, and
 do not
 claim benchmark or evaluation results that have not actually been measured.

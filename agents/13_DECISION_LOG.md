@@ -772,6 +772,60 @@ crash/cancellation evidence requires a transition ledger; child-evidence inspect
 typed query surface; or measured pilot use shows that the conservative projection hides material
 state.
 
+## ADR-024 — Explicit local artefact-root writer sessions
+
+**Decision:** Require every `LocalArtifactStore` handle to declare `writable=True` or
+`writable=False`. A writable session validates or creates the owner-only layout, opens the validated
+root directory itself, and holds a fail-fast POSIX non-blocking exclusive `flock` on that descriptor
+for its entire lifetime. Every artefact, ingestion, invocation, original-test, and run-store
+mutation asserts live authority for the exact root before effects. A read-only session requires the
+root and blob layout to exist, creates nothing, takes no writer lock, and may inspect concurrently.
+Effectful store, ingestion, run-store, original-test, and invocation boundaries retain a reentrant
+operation borrow through completion. Concurrent close waits for outstanding borrows, while close
+from inside an active operation fails rather than releasing authority mid-effect.
+
+**Status:** Accepted
+
+**Date:** 2026-08-01
+
+**Context:** Content-addressed blob publication and run-anchor no-replace writes prevented torn or
+accidental replacement, but they did not enforce the documented one-control-plane-writer assumption
+across a complete local session. Caller serialization was implicit and therefore unsuitable for
+later production composition. ADR-022 left coordination open, and ADR-023 made an exclusive writer
+protocol a public-composition prerequisite. Conversely, `patchproof run inspect` should neither
+create store layout nor wait for an active writer merely to read a known run.
+
+**Rationale:** Locking the already validated root-directory descriptor avoids a separate lock path,
+PID file, stale-age heuristic, or deletion race. Kernel `flock` provides a small fail-fast boundary
+between cooperating local processes, while explicit read-only mode preserves concurrent inspection
+and makes mutation authority visible at call sites.
+
+**Consequences:** Writer coordination is POSIX-only and fails closed when directory locking is not
+available. The descriptor is close-on-exec/non-inheritable, and lease use from a forked PID is
+rejected. Normal close or process crash/exit releases the kernel lock after the last inherited
+descriptor closes; an inherited descriptor can therefore delay release even though it cannot
+authorize forked mutation. There is no lock file to delete and no PID or age metadata from which to
+infer safety.
+
+Writable use requires native directory `flock` on a reliable local filesystem. This slice is
+measured on macOS; local Linux remains intended but unmeasured. Network, FUSE, and other user-space
+filesystem semantics are unsupported. Raw host `fork` while a writer is live is unsupported because
+an inherited descriptor can delay release, and set-ID writer execution is rejected.
+
+The lease is runtime authority only. It adds no persisted record, schema field, canonical hash, or
+migration, and it does not authenticate evidence or protect against a malicious same-UID process.
+It enforces one cooperating writer rather than supporting shared-writer scheduling. Read-only
+sessions remain integrity-validating but cannot publish; transient anchor publication may therefore
+fail closed rather than wait. A crash may still leave a durable
+`running` record, acquired repository destination, container, or quarantined workspace; stale-run
+repair, resource recovery, retention, and an authorised retry/reaper owner remain open in Q-008 and
+Q-018. Phase 1 and the public execution command remain open, including the production-HTTPS and
+approved live-Docker evidence gates.
+
+**Conditions for revisiting:** A supported non-POSIX host needs an equivalent fail-fast primitive;
+measured parallel orchestration requires shared-writer scheduling; or a recovery protocol needs a
+richer lease/transition record without weakening read-only inspection or existing evidence identity.
+
 ## ADR template
 
 ```markdown

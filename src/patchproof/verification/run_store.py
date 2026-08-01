@@ -2,15 +2,17 @@
 
 This module deliberately does not own execution. A caller or the injected invocation service
 creates a durable run, invokes the bounded execution path, and then records one orderly completed
-or failed transition. Incremental checkpoints,
-process-crash recovery, resume, migration, retention, and multi-process coordination
-remain outside this bounded store.
+or failed transition. Writable handles now require one root-exclusive local writer
+lease; incremental checkpoints, process-crash recovery, resume, migration,
+retention, and shared-writer coordination remain outside this bounded store.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -18,7 +20,7 @@ from typing import Final, Literal, Self
 
 from pydantic import BaseModel, ValidationError, field_validator, model_validator
 
-from patchproof.artifacts import ArtifactReference, LocalArtifactStore
+from patchproof.artifacts import ArtefactStoreError, ArtifactReference, LocalArtifactStore
 from patchproof.sandbox.git import RepositoryAcquisitionAttempt
 from patchproof.sandbox.models import (
     GitObjectId,
@@ -214,9 +216,9 @@ class LocalVerificationRunStore(
 ):
     """Persist bounded run anchors beside an existing local artefact store.
 
-    One active control-plane process per artefact root remains the supported
-    coordination model.  Atomic no-replace publication prevents torn anchors but
-    is not advertised as a shared-writer protocol.
+    One writable local handle holds a fail-fast process lease across the complete
+    root. Read-only handles never create layout. Atomic no-replace publication
+    prevents torn anchors but does not provide shared-writer or recovery semantics.
     """
 
     def __init__(self, artifact_store: LocalArtifactStore) -> None:
@@ -225,12 +227,65 @@ class LocalVerificationRunStore(
         self._artifacts = artifact_store
         self._root = artifact_store.root
         self._runs_root = self._root / "verification-runs"
-        self._validate_owner_directory(self._root, label="artefact store root")
-        self._ensure_owner_directory(self._runs_root, label="verification-run directory")
-        self._root_identity = self._directory_identity(self._root, label="artefact store root")
-        self._runs_root_identity = self._directory_identity(
-            self._runs_root, label="verification-run directory"
-        )
+        operation = self.writer_operation if artifact_store.writable else self.read_operation
+        with operation():
+            self._validate_owner_directory(self._root, label="artefact store root")
+            if artifact_store.writable:
+                self._ensure_owner_directory(
+                    self._runs_root,
+                    label="verification-run directory",
+                )
+            else:
+                self._validate_owner_directory(
+                    self._runs_root,
+                    label="verification-run directory",
+                )
+            self._root_identity = self._directory_identity(
+                self._root,
+                label="artefact store root",
+            )
+            self._runs_root_identity = self._directory_identity(
+                self._runs_root,
+                label="verification-run directory",
+            )
+
+    @contextmanager
+    def read_operation(self) -> Iterator[None]:
+        """Keep the backing artefact session open for one complete run read."""
+
+        stack = ExitStack()
+        try:
+            stack.enter_context(self._artifacts.read_operation())
+        except ArtefactStoreError as error:
+            raise VerificationRunStoreError(
+                "verification-run access requires an open artefact-store session"
+            ) from error
+        with stack:
+            yield
+
+    @contextmanager
+    def writer_operation(self) -> Iterator[None]:
+        """Retain the root writer lease for one complete lifecycle mutation."""
+
+        stack = ExitStack()
+        try:
+            stack.enter_context(self._artifacts.writer_operation())
+        except ArtefactStoreError as error:
+            raise VerificationRunStoreError(
+                "verification-run mutation requires the active artefact-root writer lease"
+            ) from error
+        with stack:
+            yield
+
+    def assert_writer(self) -> None:
+        """Require active root-wide writer authority for every mutation."""
+
+        try:
+            self._artifacts.assert_writer()
+        except ArtefactStoreError as error:
+            raise VerificationRunStoreError(
+                "verification-run mutation requires the active artefact-root writer lease"
+            ) from error
 
     def create(self, creation: VerificationRunCreation) -> StoredVerificationRun:
         """Durably publish the canonical construction records and start anchor."""
@@ -250,6 +305,15 @@ class LocalVerificationRunStore(
     ) -> StoredVerificationRun:
         """Publish one validated start bundle under the selected replay policy."""
 
+        with self.writer_operation():
+            return self._create_with_writer(creation, require_absent=require_absent)
+
+    def _create_with_writer(
+        self,
+        creation: VerificationRunCreation,
+        *,
+        require_absent: bool,
+    ) -> StoredVerificationRun:
         canonical_creation = _revalidate_creation(creation)
         run = canonical_creation.verification_run
         _validate_run_id(run.verification_run_id)
@@ -296,13 +360,14 @@ class LocalVerificationRunStore(
     def load(self, verification_run_id: str) -> StoredVerificationRun:
         """Reload authoritative lifecycle state and its indexed evidence graph."""
 
-        _validate_run_id(verification_run_id)
-        loaded = self._try_load(verification_run_id)
-        if loaded is None:
-            raise VerificationRunNotFoundError(
-                "verification run does not have a durable start record"
-            )
-        return loaded
+        with self.read_operation():
+            _validate_run_id(verification_run_id)
+            loaded = self._try_load(verification_run_id)
+            if loaded is None:
+                raise VerificationRunNotFoundError(
+                    "verification run does not have a durable start record"
+                )
+            return loaded
 
     def persist_acquisition_failure(
         self,
@@ -319,6 +384,22 @@ class LocalVerificationRunStore(
         lifecycle discovery remains controlled by the later final anchor.
         """
 
+        with self.writer_operation():
+            return self._persist_acquisition_failure_with_writer(
+                verification_run_id,
+                attempt=attempt,
+                repository_spec_hash=repository_spec_hash,
+                created_at=created_at,
+            )
+
+    def _persist_acquisition_failure_with_writer(
+        self,
+        verification_run_id: str,
+        *,
+        attempt: RepositoryAcquisitionAttempt,
+        repository_spec_hash: str,
+        created_at: datetime,
+    ) -> ArtifactReference:
         if not isinstance(attempt, RepositoryAcquisitionAttempt):
             raise TypeError("attempt must be a RepositoryAcquisitionAttempt")
         try:
@@ -397,6 +478,22 @@ class LocalVerificationRunStore(
     ) -> StoredVerificationRun:
         """Commit a completed lifecycle after validating its identity-bearing evidence graph."""
 
+        with self.writer_operation():
+            return self._finalize_completed_with_writer(
+                verification_run_id,
+                evidence=evidence,
+                ended_at=ended_at,
+                execution_duration_ms=execution_duration_ms,
+            )
+
+    def _finalize_completed_with_writer(
+        self,
+        verification_run_id: str,
+        *,
+        evidence: PairedOriginalTestEvidence,
+        ended_at: datetime,
+        execution_duration_ms: int,
+    ) -> StoredVerificationRun:
         if not isinstance(evidence, PairedOriginalTestEvidence):
             raise TypeError("evidence must be PairedOriginalTestEvidence")
         _validate_terminal_timing(ended_at, execution_duration_ms)
@@ -454,6 +551,26 @@ class LocalVerificationRunStore(
     ) -> StoredVerificationRun:
         """Commit a stable infrastructure failure with any durable evidence index."""
 
+        with self.writer_operation():
+            return self._finalize_failed_with_writer(
+                verification_run_id,
+                failure_kind=failure_kind,
+                evidence_index=evidence_index,
+                evidence_index_kind=evidence_index_kind,
+                ended_at=ended_at,
+                execution_duration_ms=execution_duration_ms,
+            )
+
+    def _finalize_failed_with_writer(
+        self,
+        verification_run_id: str,
+        *,
+        failure_kind: VerificationRunFailureKind | OriginalTestRunFailureKind,
+        evidence_index: ArtifactReference | None,
+        evidence_index_kind: EvidenceRootKind | None,
+        ended_at: datetime,
+        execution_duration_ms: int,
+    ) -> StoredVerificationRun:
         normalized_failure_kind = normalize_verification_run_failure_kind(failure_kind)
         _validate_terminal_timing(ended_at, execution_duration_ms)
         if (evidence_index is None) != (evidence_index_kind is None):

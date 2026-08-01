@@ -16,14 +16,18 @@ verification report with a calibrated patch-risk assessment.
 > trusted persisted metadata and must remain free of paths and secrets. An injected invocation
 > service now connects durable start, acquisition, original tests, and
 > orderly finalisation. A run-bound acquisition-failure wrapper roots failed attempts, while
-> `patchproof run inspect` renders a conservative seven-stage lifecycle summary. The
-> production acquisition path is covered with a fake Git runner, real-Git
-> workspace integration uses a test-only local provider, and Docker lifecycle tests use an
+> `patchproof run inspect` renders a conservative seven-stage lifecycle summary. Local artefact
+> handles have explicit writable/read-only modes: a writable session holds one fail-fast exclusive
+> POSIX root lease for its lifetime, while read-only inspection never creates layout or takes that
+> lease. Effectful operations retain that authority through completion, so concurrent close cannot
+> release it mid-publication. The production acquisition path is covered with a fake Git runner;
+> real-Git workspace integration uses a test-only local provider, and Docker lifecycle tests use an
 > adversarial fake client. The opt-in live-Docker tests have not run because no approved
 > digest-pinned fixture image is locally available, so Phase 1 and its repeatability/adversarial gate
 > remain open. The production execution composition and public `verify` command are not exposed:
-> reviewed policy/settings, trusted source/tool collection, writer locking, outer deadlines and
-> cancellation, runtime retention/recovery, host-path-free durable secondary-cleanup failure
+> reviewed policy/settings, trusted source/tool collection, outer deadlines and
+> cancellation, stale-running repair, runtime retention/recovery, host-path-free durable
+> secondary-cleanup failure
 > evidence, and an authorised runtime retry/reaper owner remain incomplete. Agent integrations,
 > broader verification modules, risk scoring, reporting, and
 > benchmark evaluation are not implemented. **No benchmark results exist yet.** This repository
@@ -47,7 +51,7 @@ execution and one orderly terminal record afterward. Its injected invocation ser
 commands before acquisition, roots failed acquisition attempts, preserves typed patch/workspace/
 runner failures, and validates the identity-bearing evidence graph when a batch, partial-attempt, or
 acquisition-failure root is present. It does not yet resume after a process crash, repair
-stale running records, coordinate shared writers, or provide a complete transitive artefact
+stale running records, support shared writers, or provide a complete transitive artefact
 inventory. There is not yet a public end-to-end execution CLI for that path, and no live Docker
 execution has been measured in the current repository state. The implementation does not decide
 whether a patch is correct.
@@ -126,8 +130,15 @@ uv run patchproof doctor --env-file .env
 
 Never commit credentials. The default artefact directory is the owner-only per-user path
 `~/.patchproof/artifacts`; explicit alternatives must also pass ownership, permission, type, and
-symlink checks. The runtime directory must be a real owner-only `0700` directory. The Docker client
-uses only an explicitly configured local Unix socket and an explicit empty owner-only configuration
+symlink checks. Local writers fail fast when another writer owns the same root; `run inspect` uses a
+non-waiting read-only handle and fails closed if publication is transient or integrity is uncertain.
+This coordination is not recovery or protection from a malicious same-UID process. Writable roots
+require reliable native directory-`flock` semantics on a local
+filesystem. This slice is measured on macOS; local Linux remains intended but unmeasured, and
+network/user-space filesystems are unsupported. The runtime directory must be a real owner-only
+`0700` directory.
+The Docker client uses only an explicitly configured local Unix socket and an explicit empty
+owner-only configuration
 directory; it does not inherit host Docker, proxy, or credential configuration and never pulls an
 image. Configure
 `PATCHPROOF_DOCKER_EXECUTABLE`, `PATCHPROOF_DOCKER_SOCKET`, and `PATCHPROOF_GIT_EXECUTABLE` with

@@ -50,7 +50,7 @@ A bounded local run store now persists and reloads those exact preimages before
 execution and publishes one orderly completed or failed transition after validating
 the identity-bearing evidence graph when a durable root is present.
 
-The newest bounded slice adds exact patch ingestion through a stable descriptor that requests
+The preceding bounded slice adds exact patch ingestion through a stable descriptor that requests
 `O_NOFOLLOW` where available and performs pre/post identity checks, versioned deterministic
 candidate identity, and canonical candidate evidence with content-derived logical names. The
 source-path argument is not automatically persisted, but caller-supplied `importer_version` is
@@ -66,6 +66,19 @@ also have lifecycle-wide failure kinds. `patchproof run inspect` exposes a typed
 seven-stage text/JSON projection; it labels unavailable child semantics, risk policy, and report
 state rather than inventing them.
 
+The latest bounded slice gives the local artefact root explicit writable and read-only sessions. A
+writable session holds one fail-fast POSIX non-blocking exclusive lock on the validated
+root-directory descriptor for its complete lifetime, and every producer boundary asserts that
+authority before effects. Read-only sessions require existing layout, create nothing, and remain
+lock-free for concurrent inspection. Normal close or process crash/exit releases the kernel lease
+after inherited descriptors close; close-on-exec and forked-process use rejection are enforced. This
+slice also retains writer authority through complete store, ingestion, run-store, original-test, and
+invocation operations, so concurrent close cannot release it mid-effect. Writable use requires
+reliable native directory-`flock` semantics on a local filesystem. This slice is measured on macOS;
+local Linux remains intended but unmeasured, and network/user-space filesystems are unsupported.
+The slice implements the supported one-writer contract without adding a persisted schema, recovery,
+shared-writer scheduling, or a same-UID security boundary.
+
 Trusted source/tool collectors, provenance fields absent from injected services, process-crash
 recovery, stale-running repair,
 shared-writer coordination, migration, retention, discovery indexing, and a
@@ -80,7 +93,7 @@ fake-client coverage, while two real-daemon tests are opt-in and currently skip:
 approved digest-pinned fixture image is locally available and no image is pulled
 automatically. A clean-state repeatability run across production HTTPS acquisition,
 real Docker execution, and persisted paired evidence has therefore not been
-measured. The public end-to-end execution CLI, exclusive store locking, outer phase/run deadlines
+measured. The public end-to-end execution CLI, outer phase/run deadlines
 and cancellation finalization, successful-acquisition retention/recovery ownership, host-path-free
 durable secondary-cleanup failure evidence, an authorised runtime retry/reaper owner, remaining live
 adversarial coverage, and the Phase 1 exit gate remain open; Phase 1 is not complete.

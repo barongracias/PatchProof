@@ -432,7 +432,7 @@ are also asserted inputs until trusted collectors exist. Existing component evid
 where supported. The bounded local run store now persists both preimages before
 execution and validates their cross-record bindings against the identity-bearing
 original-test graph during one orderly finalisation. Checkpoints, crash
-resume/recovery, stale-running repair, shared writers, migration, retention,
+resume/recovery, stale-running repair, shared-writer scheduling, migration, retention,
 discovery indexing, and a complete transitive artefact inventory remain part of
 Q-008; no current code should claim full harness repeatability from the
 runner-owned hash alone.
@@ -650,6 +650,20 @@ references; no durable schema accepts them. Run finalization does not persist th
 either handle. A public composition still needs host-path-free durable secondary-cleanup failure
 evidence and an authorised runtime retry/reaper owner.
 
+## Local artefact-store session authority
+
+`LocalArtifactStore` access mode and its root writer lease are runtime-only contracts, not
+persisted schemas. Writable mode holds one fail-fast POSIX exclusive lock on the validated
+root-directory descriptor and every effectful boundary retains that authority through completion;
+concurrent close waits for in-flight operations. Read-only mode requires an existing layout, creates
+nothing, and remains lock-free. Normal close or process crash/exit
+releases the kernel lock after the last inherited descriptor closes; close-on-exec and fork-use
+rejection reduce accidental descriptor retention. No record hash, anchor layout, or version-1
+schema changes. The lease does not encode PID/age metadata, repair a running record, authorize
+resource deletion, support shared writers, or authenticate same-UID peers. Writable use requires
+reliable native directory-`flock` semantics on a local filesystem. This slice is measured on macOS;
+local Linux remains intended but unmeasured, and network/user-space filesystems are unsupported.
+
 ## Durable verification-run store records
 
 **Purpose.** `VerificationRunStartRecord`, `VerificationRunArtifactManifest`, and
@@ -659,7 +673,8 @@ without coupling persistence to `OriginalTestRunner`.
 `start.json` is the discovery anchor for the exact canonical
 `OriginalTestHarnessConfiguration`, `VerificationInputIdentity`, and running
 `VerificationRun` records. `create_new` rejects any pre-existing durable start under the selected
-invocation ID; this prevents replay but is not a shared-writer lock. `final.json`, when present,
+invocation ID; this prevents replay but is not itself a writer lock. The surrounding writable
+artefact-store session supplies root-exclusive coordination. `final.json`, when present,
 binds that start-anchor
 hash to one root manifest and one terminal run record. The manifest repeats the
 run/task/candidate/base/patch identity, lists the three construction references, and uses root kinds
@@ -703,9 +718,9 @@ repository acquisition, or no durable original-test index. `VerificationRunFailu
 pre-run acquisition/patch/materialisation failures and the existing original-test infrastructure
 failures; legacy original-test enum values normalise without changing persisted strings.
 
-**Deferred semantics.** The store loads only a known run ID and assumes one active
-control-plane process per artefact root. It does not implement checkpoints,
-process-crash resume/recovery, stale-running repair, concurrent-writer locking,
+**Deferred semantics.** One writable session is enforced per artefact root while concurrent
+read-only sessions remain supported. The store loads only a known run ID and does not implement
+checkpoints, process-crash resume/recovery, stale-running repair, shared-writer scheduling,
 migrations, retention/garbage collection, discovery indexing, production composition, or a
 complete transitive artefact inventory. A crash before final-anchor
 publication, after start publication has returned, leaves the durable start record

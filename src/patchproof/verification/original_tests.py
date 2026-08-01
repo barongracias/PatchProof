@@ -14,6 +14,7 @@ import hashlib
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -22,7 +23,7 @@ from urllib.parse import urlsplit
 
 from pydantic import ConfigDict, Field, ValidationError, model_validator
 
-from patchproof.artifacts import ArtifactReference, LocalArtifactStore
+from patchproof.artifacts import ArtefactStoreError, ArtifactReference, LocalArtifactStore
 from patchproof.sandbox.docker import (
     DockerCleanupReason,
     DockerClient,
@@ -524,6 +525,30 @@ class OriginalTestRunner:
     ) -> PairedOriginalTestEvidence:
         """Execute the supported paired slice and persist all emitted evidence."""
 
+        operation = ExitStack()
+        try:
+            operation.enter_context(self._store.writer_operation())
+        except ArtefactStoreError as error:
+            raise OriginalTestRunError(
+                OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED,
+                "original-test execution requires active artefact-root writer authority",
+            ) from error
+        with operation:
+            return self._run_with_writer(
+                verification_run=verification_run,
+                acquisition=acquisition,
+                task=task,
+                candidate=candidate,
+            )
+
+    def _run_with_writer(
+        self,
+        *,
+        verification_run: VerificationRunCreation,
+        acquisition: RepositoryAcquisitionOutcome,
+        task: LoadedTaskManifest,
+        candidate: PatchCandidate,
+    ) -> PairedOriginalTestEvidence:
         verification_run, image = self._validate_bindings(verification_run, task, candidate)
         run_record = verification_run.verification_run
         instrumented_commands = preflight_original_test_commands(task)
