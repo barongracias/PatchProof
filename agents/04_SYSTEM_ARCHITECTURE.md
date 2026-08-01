@@ -4,7 +4,8 @@ Status: accepted architecture for the Python/pytest MVP. This document is the
 source of truth for component boundaries. A deterministic Phase 1 slice now
 implements repository acquisition, exact base/candidate materialisation,
 tracked-content export, constrained local-Docker execution, and pytest JUnit
-evidence recording. The broader context, verifier, risk, and report pipeline is
+evidence recording plus bounded known-run lifecycle persistence. The broader
+context, verifier, risk, and report pipeline is
 still proposed; this document must not be read as evidence that those components
 or a complete end-to-end CLI are implemented.
 
@@ -126,6 +127,7 @@ flowchart LR
     Streams --> Records[ExecutionResult and TestResult records]
     JUnit --> Records
     Records --> Artefacts[Content-addressed evidence and batch index]
+    Artefacts --> RunStore[Known-run start and final anchors]
 ```
 
 `GitRepositoryAcquirer` accepts only a curated, credential-free HTTPS origin and
@@ -147,7 +149,10 @@ Control repositories contain `.git` and are never mounted into Docker.
 commit, and tree; rejects untracked, special, colliding, cross-device, or unsafe
 paths; and copies only approved regular files and internal symlinks into a fresh
 owner-only tree. It retains executable and symlink semantics and emits a
-canonical content manifest plus host-path-free export metadata. Each declared
+canonical content manifest plus host-path-free export metadata. The version-2
+export policy persists a manifest-byte ceiling within a 64 MiB verifier safety
+maximum; both exporter and consumer enforce it before manifest persistence or
+parsing. Each declared
 command receives a fresh base or candidate export, so commands do not share
 filesystem mutations.
 
@@ -291,8 +296,9 @@ execution.
 Initial interfaces should be deliberately narrow:
 
 - `TaskStore`: load and validate task manifests;
-- `VerificationRunStore`: create, append to, finalise, and resume invocation
-  records without confusing them with agent or experiment runs;
+- `VerificationRunStore`: create, load, and finalise bounded invocation records
+  without confusing them with agent or experiment runs; append/checkpoint and
+  resume are future extensions;
 - `RepositoryProvider`: acquire an exact commit and create isolated control
   workspaces; the implemented boundaries are `GitRepositoryAcquirer`,
   `WorkspaceMaterializer`, and `WorkspaceExporter`;
@@ -331,20 +337,24 @@ inconclusive assessment.
 
 ## Persistence and provenance
 
-For the MVP, keep an append-only run directory containing versioned JSON metadata
-and content-addressed artefacts. A local SQLite index may make discovery easier,
-but must be rebuildable from the artefact manifests; no managed database is
-required. A logical layout is:
+For the MVP, keep versioned JSON metadata and content-addressed artefacts. The
+implemented bounded lifecycle store uses the SHA-256 of the externally known run
+ID as a path-safe directory key; the unhashed run ID remains inside each validated
+anchor. A local SQLite index may later make discovery easier, but must be
+rebuildable from canonical records; no managed database is required. The current
+layout is:
 
 ```text
 artefacts/
   blobs/<sha256>
-  tasks/<task-id>/<manifest-hash>.json
-  verification-runs/<verification-run-id>/run.json
-  verification-runs/<verification-run-id>/artefact-manifest.json
-  reports/<report-id>/report.json
-  reports/<report-id>/report.md
+  verification-runs/<sha256-of-run-id>/start.json
+  verification-runs/<sha256-of-run-id>/final.json  # only after orderly finalisation
 ```
+
+The anchors refer to canonical construction, root-manifest, and lifecycle records
+in `blobs/`. The root manifest lists construction references, one optional
+original-test batch/attempt root, and execution/test IDs. It is deliberately not
+a flat inventory of every transitively referenced raw byte artefact.
 
 Bounded captured stdout/stderr prefixes, traces, diffs, generated tests, coverage
 data, and mutation outputs are stored as blobs referenced by digest. Metadata
@@ -362,8 +372,12 @@ bytes when reserved capture succeeds, `ExecutionResult` and `TestResult` JSON, a
 a paired original-test batch index. The batch references the exact acquisition
 attempt/success metadata, materialisation record, successful incremental attempt
 record, exports, and executions. A typed failure carries the latest durable
-failed attempt index on a mid-batch or final-batch persistence failure, although
-there is no cross-process run index or crash-recovery protocol yet. Acquisition
+attempt index on a mid-batch or final-batch persistence failure; it is failed when
+fallback persistence succeeds and may otherwise be the preceding running or
+successful index. There is no process-crash resume, stale-running repair,
+cross-process discovery
+index, or shared-writer protocol yet. The separate run store can bind that known
+index into one orderly failed transition. Acquisition
 command evidence stores stream digests and sizes rather than placing raw Git
 streams in the artefact store. Cleanup status is independent of the primary process
 terminal state, so an exited command cannot hide an unverified container cleanup.
@@ -384,20 +398,30 @@ candidate identity and format, caller-asserted clean verifier revision,
 configuration hash, image, module schedule, evidence-only policy, and canonical
 caller-asserted tool versions.
 Both preimages carry explicit identity and canonicalization versions. They are
-available as canonical records from the factory, but a durable run record/store is
-still absent.
+persisted before execution by `LocalVerificationRunStore` as content-addressed
+records referenced from one canonical `start.json` anchor. The same store can
+publish one `final.json` anchor after an orderly completed or failed transition.
+Finalisation reloads and strictly validates the identity-bearing original-test
+graph rooted at a complete batch or partial attempt, including duplicated indexes,
+workspace exports, execution/test pairs, and their bindings to the run and harness.
+`completed` means the bounded workflow completed; it does not mean tests passed or
+the patch is correct.
 
 This narrow configuration does not claim that injected acquisition,
 materialisation, export, cleanup, Docker-control, or trusted-tool services used
-settings that the runner cannot inspect. Their existing evidence remains separate;
-binding those policies into a persisted run manifest is intentionally deferred to
-the Q-008 run-store slice.
+settings that the runner cannot inspect. Their existing evidence remains separate.
+The store validates recorded policy evidence where it is reachable, but cannot
+turn caller assertions or missing producer fields into observed provenance.
 
-The first `LocalArtifactStore` increment supports one active control-plane process
-per store root, and callers must serialize access. Shared-writer and cross-process
-coordination are unsupported until Q-008 is resolved with tested locking or an
-equivalent atomic no-replace protocol. Parallel experiment execution must not use
-one root until that contract exists.
+`LocalArtifactStore` and `LocalVerificationRunStore` support one active
+control-plane process per store root, and callers must serialize access. Start and
+final anchors use owner-only directories/files, no-follow bounded reads,
+content-addressed child records, fsync, and atomic no-replace publication. They
+prevent a torn orderly commit but are not a shared-writer, authentication, or
+process-crash recovery protocol. Once start publication has returned, a later
+crash before `final.json` leaves a running start record with no automatic
+stale-run repair. Parallel experiment
+execution must not use one root until Q-008 defines and tests coordination.
 
 ## Local and future managed execution
 
@@ -446,8 +470,13 @@ stored report remain the primary MVP workflow.
   infrastructure or evidence conditions rather than test failures.
 - Paired original tests persist a running attempt index before execution and
   update it after each command. A typed mid-batch failure returns the latest
-  failed index instead of orphaning earlier content-addressed records, while the
-  cross-process/crash recovery index remains unresolved in Q-008.
+  durable index instead of orphaning earlier content-addressed records. That index
+  is failed when fallback persistence succeeds and may otherwise be the preceding
+  running or successful index; the run store can commit the known index once
+  after an orderly failure.
+- A crash after completed start-anchor publication but before the final anchor
+  leaves a durable `running` record. Resume, stale-run repair, checkpoint discovery, and
+  cross-process recovery remain unresolved in Q-008.
 - A failed baseline prevents comparisons that require a healthy baseline, but it
   does not erase independent static findings.
 - Every module declares prerequisites and emits `not_run` with a reason when they

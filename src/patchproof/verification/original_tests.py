@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Literal, Protocol, Self
 
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, ValidationError, model_validator
 
 from patchproof.artifacts import ArtifactReference, LocalArtifactStore
 from patchproof.sandbox.docker import (
@@ -28,8 +28,13 @@ from patchproof.sandbox.docker import (
     DockerExecutionOutcome,
     DockerExecutionRequest,
     execute_in_local_docker,
+    revalidate_local_docker_execution_outcome,
 )
-from patchproof.sandbox.git import RepositoryAcquisitionOutcome
+from patchproof.sandbox.git import (
+    RepositoryAcquisitionAttempt,
+    RepositoryAcquisitionMetadata,
+    RepositoryAcquisitionOutcome,
+)
 from patchproof.sandbox.models import (
     BaseWorkspace,
     CandidateWorkspace,
@@ -48,10 +53,13 @@ from patchproof.sandbox.models import (
     VerificationRunStatus,
 )
 from patchproof.sandbox.workspace_export import (
+    MAX_WORKSPACE_CONTENT_MANIFEST_BYTES,
     CapturedPytestJUnit,
     ExecutionWorkspaceExportMetadata,
     PytestJUnitResultToken,
     RuntimeExecutionWorkspaceHandle,
+    WorkspaceContentManifest,
+    WorkspaceEntryKind,
     WorkspaceExportError,
 )
 from patchproof.sandbox.workspaces import (
@@ -84,7 +92,7 @@ from patchproof.verification.run_records import (
 )
 
 _PRODUCER = "patchproof.original-tests@1"
-_ENVIRONMENT = (("PYTHONHASHSEED", "0"), ("TZ", "UTC"))
+ORIGINAL_TEST_ENVIRONMENT = (("PYTHONHASHSEED", "0"), ("TZ", "UTC"))
 
 
 class OriginalTestRunFailureKind(StrEnum):
@@ -323,13 +331,29 @@ class OriginalTestAttemptRecord(PersistedModel):
                 raise ValueError("failed attempts require failure kind and sequence")
             if self.failure_sequence >= paired:
                 raise ValueError("attempt failure sequence is outside the paired command set")
+            included_failure_sequences = {len(self.entries)}
+            if self.entries:
+                included_failure_sequences.add(len(self.entries) - 1)
+            if self.failure_sequence not in included_failure_sequences:
+                raise ValueError(
+                    "failed attempt entries must stop at or immediately before the failure sequence"
+                )
+            completed_prefix = self.entries[: self.failure_sequence]
+            if any(
+                entry.execution_record is None
+                or entry.execution_workspace_disposition
+                is not ExecutionWorkspaceDisposition.REMOVED
+                for entry in completed_prefix
+            ):
+                raise ValueError("entries before a failed sequence must be complete and removed")
         elif self.failure_kind is not None or self.failure_sequence is not None:
             raise ValueError("non-failed attempts cannot carry failure evidence")
         if self.state == "running" and any(
-            entry.execution_workspace_disposition is not ExecutionWorkspaceDisposition.REMOVED
+            entry.execution_record is None
+            or entry.execution_workspace_disposition is not ExecutionWorkspaceDisposition.REMOVED
             for entry in self.entries
         ):
-            raise ValueError("running attempts can index only removed completed workspaces")
+            raise ValueError("running attempts can index only complete removed workspaces")
         if self.state == "succeeded" and (
             len(self.entries) != paired
             or any(entry.execution_record is None for entry in self.entries)
@@ -936,7 +960,7 @@ class OriginalTestRunner:
                 gid=self._gid,
                 limits=self._sandbox.limits,
                 tmpfs_bytes=self._tmpfs_bytes,
-                environment=_ENVIRONMENT,
+                environment=ORIGINAL_TEST_ENVIRONMENT,
             )
             if request.shm_bytes != self._configuration.writable_shm_bytes:
                 raise OriginalTestRunError(
@@ -957,6 +981,13 @@ class OriginalTestRunner:
                 ) from error
             ended_ns = self._monotonic_ns()
             ended_at = self._clock()
+            try:
+                outcome = revalidate_local_docker_execution_outcome(outcome)
+            except (TypeError, ValueError) as error:
+                raise OriginalTestRunError(
+                    OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED,
+                    "Docker executor outcome failed strict revalidation",
+                ) from error
             workspace_removal_safe = outcome.cleanup.reason in {
                 DockerCleanupReason.NOT_REQUIRED,
                 DockerCleanupReason.CONFIRMED_ABSENT,
@@ -983,7 +1014,7 @@ class OriginalTestRunner:
                 command=instrumented.argv,
                 test_command=declared.argv,
                 logical_cwd=logical_cwd,
-                environment=_ENVIRONMENT,
+                environment=ORIGINAL_TEST_ENVIRONMENT,
                 repository_state=repository_state,
                 environment_image=image,
                 sandbox=self._sandbox,
@@ -1083,6 +1114,7 @@ class OriginalTestRunner:
         role: WorkspaceRole,
         sequence: int,
     ) -> RecordedWorkspaceExport:
+        _validate_export_manifest(lease)
         run_key = _identity_key(verification_run_id)
         prefix = f"verification-runs/{run_key}/workspace-exports/{sequence:04d}-{role.value}"
         content_manifest = self._store.put(
@@ -1284,13 +1316,38 @@ class OriginalTestRunner:
         task: LoadedTaskManifest,
         acquisition: RepositoryAcquisitionOutcome,
     ) -> TrustedBareRepositoryHandle:
+        if not isinstance(acquisition, RepositoryAcquisitionOutcome):
+            raise OriginalTestRunError(
+                OriginalTestRunFailureKind.INPUT_BINDING_MISMATCH,
+                "repository acquisition evidence has an invalid outer record",
+            )
         acquired = acquisition.acquired_repository
-        if acquired is None or acquisition.attempt.terminal_state != "succeeded":
+        if (
+            acquired is None
+            or acquisition.error is not None
+            or acquisition.attempt.terminal_state != "succeeded"
+        ):
             raise OriginalTestRunError(
                 OriginalTestRunFailureKind.INPUT_BINDING_MISMATCH,
                 "original tests require a successful repository acquisition",
             )
-        metadata = acquired.metadata
+        try:
+            attempt = RepositoryAcquisitionAttempt.model_validate(
+                acquisition.attempt.model_dump(mode="python", warnings=False)
+            )
+            metadata = RepositoryAcquisitionMetadata.model_validate(
+                acquired.metadata.model_dump(mode="python", warnings=False)
+            )
+        except (AttributeError, ValidationError) as error:
+            raise OriginalTestRunError(
+                OriginalTestRunFailureKind.INPUT_BINDING_MISMATCH,
+                "repository acquisition records failed strict revalidation",
+            ) from error
+        if attempt != acquisition.attempt or metadata != acquired.metadata:
+            raise OriginalTestRunError(
+                OriginalTestRunFailureKind.INPUT_BINDING_MISMATCH,
+                "repository acquisition records are not canonical",
+            )
         handle = acquired.handle
         expected = (
             (metadata.requested_url, task.manifest.repository.repository_url),
@@ -1300,13 +1357,13 @@ class OriginalTestRunner:
             (handle.repository_url, metadata.resolved_url),
             (handle.resolved_commit, metadata.resolved_commit),
             (
-                acquisition.attempt.repository_spec_hash,
+                attempt.repository_spec_hash,
                 canonical_model_digest(task.manifest.repository),
             ),
-            (acquisition.attempt.policy.policy_version, metadata.acquisition_policy_version),
-            (acquisition.attempt.policy_hash, canonical_model_digest(acquisition.attempt.policy)),
-            (acquisition.attempt.git_version, metadata.git_version),
-            (acquisition.attempt.success_metadata_hash, canonical_model_digest(metadata)),
+            (attempt.policy.policy_version, metadata.acquisition_policy_version),
+            (attempt.policy_hash, canonical_model_digest(attempt.policy)),
+            (attempt.git_version, metadata.git_version),
+            (attempt.success_metadata_hash, canonical_model_digest(metadata)),
         )
         if any(observed != required for observed, required in expected):
             raise OriginalTestRunError(
@@ -1448,6 +1505,20 @@ def _validate_export_binding(
     candidate: PatchCandidate,
 ) -> None:
     metadata = lease.metadata
+    try:
+        canonical_metadata = ExecutionWorkspaceExportMetadata.model_validate(
+            metadata.model_dump(mode="python", warnings=False)
+        )
+    except (AttributeError, ValidationError) as error:
+        raise OriginalTestRunError(
+            OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED,
+            "execution workspace export metadata failed strict revalidation",
+        ) from error
+    if canonical_metadata != metadata:
+        raise OriginalTestRunError(
+            OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED,
+            "execution workspace export metadata is not canonical",
+        )
     expected_candidate_id = candidate.candidate_id if role is WorkspaceRole.CANDIDATE else None
     expected_patch_hash = candidate.patch_hash if role is WorkspaceRole.CANDIDATE else None
     expected = (
@@ -1465,6 +1536,127 @@ def _validate_export_binding(
             OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED,
             "execution workspace export does not match its bound source",
         )
+
+
+def _validate_export_manifest(lease: ExecutionWorkspace) -> None:
+    data = lease.content_manifest_bytes
+    if not isinstance(data, bytes):
+        raise OriginalTestRunError(
+            OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED,
+            "workspace content manifest must be exact bytes",
+        )
+    metadata = lease.metadata
+    if len(data) > MAX_WORKSPACE_CONTENT_MANIFEST_BYTES:
+        raise OriginalTestRunError(
+            OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED,
+            "workspace content manifest exceeds the verifier safety limit",
+        )
+    if len(data) != metadata.content_manifest_byte_count:
+        raise OriginalTestRunError(
+            OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED,
+            "workspace content manifest byte count does not match export metadata",
+        )
+    if len(data) > metadata.policy.max_manifest_bytes:
+        raise OriginalTestRunError(
+            OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED,
+            "workspace content manifest exceeds its recorded manifest-byte policy",
+        )
+    if sha256_digest(data) != metadata.workspace_digest:
+        raise OriginalTestRunError(
+            OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED,
+            "workspace content manifest digest does not match export metadata",
+        )
+    try:
+        manifest = WorkspaceContentManifest.model_validate_json(data, strict=True)
+    except (ValidationError, WorkspaceExportError) as error:
+        raise OriginalTestRunError(
+            OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED,
+            "workspace content manifest failed strict validation",
+        ) from error
+    if canonical_json_bytes(manifest) != data:
+        raise OriginalTestRunError(
+            OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED,
+            "workspace content manifest is not canonical JSON",
+        )
+
+    directories = {
+        "/".join(parts[:depth])
+        for entry in manifest.entries
+        for parts in (entry.path.split("/"),)
+        for depth in range(1, len(parts))
+    }
+    executable_count = sum(entry.git_mode == "100755" for entry in manifest.entries)
+    symlink_count = sum(entry.kind is WorkspaceEntryKind.SYMLINK for entry in manifest.entries)
+    maximum_depth = max(
+        (entry.path.count("/") + 1 for entry in manifest.entries),
+        default=0,
+    )
+    aggregates = (
+        (metadata.file_count, len(manifest.entries), "file count"),
+        (metadata.directory_count, len(directories), "directory count"),
+        (
+            metadata.executable_file_count,
+            executable_count,
+            "executable-file count",
+        ),
+        (metadata.symlink_count, symlink_count, "symlink count"),
+        (
+            metadata.total_content_bytes,
+            sum(entry.byte_count for entry in manifest.entries),
+            "total content bytes",
+        ),
+        (metadata.maximum_depth, maximum_depth, "maximum depth"),
+    )
+    mismatch = next(
+        (label for observed, expected, label in aggregates if observed != expected), None
+    )
+    if mismatch is not None:
+        raise OriginalTestRunError(
+            OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED,
+            f"workspace export metadata {mismatch} does not match its content manifest",
+        )
+
+    policy = metadata.policy
+    if metadata.file_count > policy.max_files:
+        raise OriginalTestRunError(
+            OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED,
+            "workspace content manifest exceeds its recorded file-count policy",
+        )
+    if metadata.file_count + metadata.directory_count > policy.max_entries:
+        raise OriginalTestRunError(
+            OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED,
+            "workspace content manifest exceeds its recorded entry-count policy",
+        )
+    if metadata.total_content_bytes > policy.max_total_content_bytes:
+        raise OriginalTestRunError(
+            OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED,
+            "workspace content manifest exceeds its recorded total-byte policy",
+        )
+    if metadata.maximum_depth > policy.max_depth:
+        raise OriginalTestRunError(
+            OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED,
+            "workspace content manifest exceeds its recorded depth policy",
+        )
+    for entry in manifest.entries:
+        entry_limit = (
+            policy.max_symlink_target_bytes
+            if entry.kind is WorkspaceEntryKind.SYMLINK
+            else policy.max_file_bytes
+        )
+        if entry.byte_count > entry_limit:
+            raise OriginalTestRunError(
+                OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED,
+                "workspace content manifest entry exceeds its recorded byte policy",
+            )
+        encoded_path = entry.path.encode("utf-8")
+        if len(encoded_path) > policy.max_path_bytes or any(
+            len(component.encode("utf-8")) > policy.max_component_bytes
+            for component in entry.path.split("/")
+        ):
+            raise OriginalTestRunError(
+                OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED,
+                "workspace content manifest path exceeds its recorded path policy",
+            )
 
 
 def _repository_identity(
@@ -1517,6 +1709,7 @@ def _random_id(prefix: str) -> str:
 
 
 __all__ = [
+    "ORIGINAL_TEST_ENVIRONMENT",
     "DockerExecutor",
     "ExecutionWorkspace",
     "ExecutionWorkspaceDisposition",

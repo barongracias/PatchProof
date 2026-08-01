@@ -142,6 +142,66 @@ def test_store_rejects_non_regular_blob_path(tmp_path: Path) -> None:
         _put(store, data)
 
 
+@pytest.mark.skipif(
+    os.name != "posix" or not hasattr(os, "mkfifo"),
+    reason="POSIX FIFO semantics required",
+)
+def test_read_rejects_fifo_before_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = b"blocked"
+    store = LocalArtifactStore(tmp_path / "artefacts")
+    reference = ArtifactReference(
+        digest=f"sha256:{hashlib.sha256(data).hexdigest()}",
+        byte_count=len(data),
+        media_type="text/plain",
+        producer="unit-test/v1",
+        logical_name="runs/run-1/fifo.log",
+    )
+    fifo = _blob_path(store, data)
+    os.mkfifo(fifo, mode=0o600)
+    original_open = os.open
+
+    def guarded_open(path: str | Path, flags: int) -> int:
+        if Path(path) == fifo:
+            pytest.fail("FIFO blob path was opened before file-type validation")
+        return original_open(path, flags)
+
+    monkeypatch.setattr(os, "open", guarded_open)
+
+    with pytest.raises(ArtefactStoreError, match="regular file"):
+        store.read(reference, max_bytes=len(data))
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or not hasattr(os, "O_NONBLOCK"),
+    reason="POSIX nonblocking-open semantics required",
+)
+def test_read_opens_blob_nonblocking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = b"nonblocking"
+    store = LocalArtifactStore(tmp_path / "artefacts")
+    reference = _put(store, data)
+    blob = _blob_path(store, data)
+    original_open = os.open
+    observed_flags: int | None = None
+
+    def recording_open(path: str | Path, flags: int) -> int:
+        nonlocal observed_flags
+        if Path(path) == blob:
+            observed_flags = flags
+        return original_open(path, flags)
+
+    monkeypatch.setattr(os, "open", recording_open)
+
+    assert store.read(reference, max_bytes=len(data)) == data
+    assert observed_flags is not None
+    assert observed_flags & os.O_NONBLOCK
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX symlink semantics required")
 def test_store_rejects_symlink_blob_path(tmp_path: Path) -> None:
     data = b"blocked"
@@ -204,6 +264,33 @@ def test_read_rejects_blob_with_an_unexpected_hard_link(tmp_path: Path) -> None:
     store = LocalArtifactStore(tmp_path / "artefacts")
     reference = _put(store, data)
     os.link(_blob_path(store, data), tmp_path / "second-link")
+
+    with pytest.raises(ArtefactStoreError, match="hard-link count"):
+        store.read(reference, max_bytes=len(data))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX hard-link semantics required")
+def test_read_revalidates_hard_link_count_after_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = b"linked during read"
+    store = LocalArtifactStore(tmp_path / "artefacts")
+    reference = _put(store, data)
+    blob = _blob_path(store, data)
+    second_link = tmp_path / "second-link"
+    original_read = os.read
+    linked = False
+
+    def read_then_link(descriptor: int, byte_count: int) -> bytes:
+        nonlocal linked
+        chunk = original_read(descriptor, byte_count)
+        if not linked:
+            os.link(blob, second_link)
+            linked = True
+        return chunk
+
+    monkeypatch.setattr(os, "read", read_then_link)
 
     with pytest.raises(ArtefactStoreError, match="hard-link count"):
         store.read(reference, max_bytes=len(data))

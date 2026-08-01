@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from patchproof.sandbox.workspace_export import (
+    MAX_WORKSPACE_CONTENT_MANIFEST_BYTES,
     RuntimeExecutionWorkspaceHandle,
     SecureExecutionWorkspaceManager,
     WorkspaceExporter,
@@ -175,6 +176,9 @@ def test_exports_only_tracked_content_with_deterministic_host_free_metadata(
     assert str(tmp_path) not in first.content_manifest_bytes.decode()
     assert first.metadata.workspace_digest == sha256_digest(first.content_manifest_bytes)
     assert first.metadata.policy == WorkspaceExportPolicy()
+    assert first.metadata.policy.policy_version == "workspace-export-v2"
+    assert first.metadata.exporter_version == "workspace-exporter-v2"
+    assert first.metadata.policy.max_manifest_bytes == MAX_WORKSPACE_CONTENT_MANIFEST_BYTES
     assert first.metadata.policy_hash == canonical_model_digest(first.metadata.policy)
     assert first.metadata.policy_version == first.metadata.policy.policy_version
     assert (first_path / "pkg" / "data.txt").stat().st_ino != (
@@ -369,6 +373,25 @@ def test_rejects_escaping_symlink_and_exact_file_limit(tmp_path: Path) -> None:
     with pytest.raises(WorkspaceExportError) as captured:
         limited.export(source)
     assert captured.value.kind is WorkspaceExportFailureKind.LIMIT_EXCEEDED
+
+
+def test_rejects_content_manifest_larger_than_its_persisted_policy(
+    tmp_path: Path,
+) -> None:
+    manager, source, git = _control_workspace(tmp_path, index=b"")
+    execution_manager, exporter = _exporter(
+        tmp_path,
+        manager,
+        git,
+        policy=WorkspaceExportPolicy(max_manifest_bytes=1),
+    )
+
+    with pytest.raises(WorkspaceExportError) as captured:
+        exporter.export(source)
+
+    assert captured.value.kind is WorkspaceExportFailureKind.LIMIT_EXCEEDED
+    assert "content manifest" in captured.value.detail
+    assert list(execution_manager.root.iterdir()) == []
 
 
 def test_execution_cleanup_never_follows_workspace_symlinks(tmp_path: Path) -> None:

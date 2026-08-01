@@ -38,6 +38,7 @@ from patchproof.sandbox.workspaces import (
 )
 from patchproof.serialization import canonical_json_bytes, canonical_model_digest, sha256_digest
 
+MAX_WORKSPACE_CONTENT_MANIFEST_BYTES: Final[int] = 64 * 1024 * 1024
 _OWNER_ONLY_DIRECTORY_MODE = 0o700
 _OWNER_ONLY_FILE_MODE = 0o600
 _OWNER_ONLY_EXECUTABLE_MODE = 0o700
@@ -101,9 +102,14 @@ class WorkspaceExportPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     schema_version: Literal["1"] = "1"
-    policy_version: str = "workspace-export-v1"
+    policy_version: str = "workspace-export-v2"
     max_files: int = Field(default=100_000, gt=0)
     max_entries: int = Field(default=150_000, gt=0)
+    max_manifest_bytes: int = Field(
+        default=MAX_WORKSPACE_CONTENT_MANIFEST_BYTES,
+        gt=0,
+        le=MAX_WORKSPACE_CONTENT_MANIFEST_BYTES,
+    )
     max_file_bytes: int = Field(default=32 * 1024 * 1024, gt=0)
     max_total_content_bytes: int = Field(default=512 * 1024 * 1024, gt=0)
     max_path_bytes: int = Field(default=4096, gt=0)
@@ -200,7 +206,7 @@ class ExecutionWorkspaceExportMetadata(BaseModel):
     symlink_count: int = Field(ge=0)
     total_content_bytes: int = Field(ge=0)
     maximum_depth: int = Field(ge=0)
-    exporter_version: Literal["workspace-exporter-v1"] = "workspace-exporter-v1"
+    exporter_version: Literal["workspace-exporter-v2"] = "workspace-exporter-v2"
     policy: WorkspaceExportPolicy
     policy_version: str
     policy_hash: Sha256Digest
@@ -992,6 +998,11 @@ class WorkspaceExporter:
                 )
             manifest = WorkspaceContentManifest(entries=content_entries)
             manifest_bytes = canonical_json_bytes(manifest)
+            if len(manifest_bytes) > self._policy.max_manifest_bytes:
+                raise WorkspaceExportError(
+                    WorkspaceExportFailureKind.LIMIT_EXCEEDED,
+                    "workspace content manifest exceeds the export policy",
+                )
             metadata = _build_metadata(
                 source=source,
                 git_snapshot=initial_git,
@@ -2264,6 +2275,7 @@ def _open_directory_at(parent_fd: int, name: str) -> int:
 
 
 __all__ = [
+    "MAX_WORKSPACE_CONTENT_MANIFEST_BYTES",
     "CapturedPytestJUnit",
     "ExecutionWorkspaceExportMetadata",
     "ExecutionWorkspaceLease",

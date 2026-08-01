@@ -155,7 +155,7 @@ class DockerCapabilityLimitation(StrEnum):
     HOSTILE_CODE_BOUNDARY_INCOMPLETE = "docker_hostile_code_boundary_incomplete"
 
 
-_CAPABILITY_LIMITATIONS = (
+LOCAL_DOCKER_CAPABILITY_LIMITATIONS: tuple[DockerCapabilityLimitation, ...] = (
     DockerCapabilityLimitation.OUTPUT_LIMIT_HOST_OBSERVED,
     DockerCapabilityLimitation.WRITABLE_STORAGE_POLLING,
     DockerCapabilityLimitation.DAEMON_RESOURCE_FEATURES_NOT_PREFLIGHTED,
@@ -432,8 +432,17 @@ class DockerExecutionOutcome:
             raise ValueError("exited Docker commands require an exit code")
         if self.terminal_reason is DockerTerminalReason.OOM_KILLED and self.oom_killed is not True:
             raise ValueError("OOM-killed Docker outcome requires OOM evidence")
-        if len(self.capability_limitations) != len(set(self.capability_limitations)):
-            raise ValueError("Docker capability limitations must not contain duplicates")
+        if (
+            type(self.capability_limitations) is not tuple
+            or any(
+                type(item) is not DockerCapabilityLimitation for item in self.capability_limitations
+            )
+            or self.capability_limitations != LOCAL_DOCKER_CAPABILITY_LIMITATIONS
+        ):
+            raise ValueError(
+                "Docker capability limitations must contain the complete ordered "
+                "local-Docker limitation set as typed enum values"
+            )
 
     @property
     def cleanup_attempted(self) -> bool:
@@ -446,6 +455,118 @@ class DockerExecutionOutcome:
         """Return true only when daemon-backed absence was confirmed."""
 
         return self.cleanup.confirmed_absent
+
+
+def revalidate_local_docker_execution_outcome(
+    outcome: DockerExecutionOutcome,
+) -> DockerExecutionOutcome:
+    """Strictly reconstruct one local-Docker outcome at an injected boundary.
+
+    Frozen dataclasses can still be produced through validation-bypassing helpers
+    such as ``object.__setattr__``.  Reconstruct every nested value before callers
+    use cleanup evidence to decide whether a bind-mounted workspace may be
+    removed.
+    """
+
+    if type(outcome) is not DockerExecutionOutcome:
+        raise TypeError("Docker execution outcome must use the exact supported type")
+    if type(outcome.terminal_reason) is not DockerTerminalReason:
+        raise ValueError("Docker terminal reason must use the typed enum")
+    if outcome.image_id is not None and not isinstance(outcome.image_id, str):
+        raise ValueError("Docker outcome image ID must be text or None")
+    if outcome.container_name is not None and not isinstance(outcome.container_name, str):
+        raise ValueError("Docker outcome container name must be text or None")
+    if outcome.container_id is not None and not isinstance(outcome.container_id, str):
+        raise ValueError("Docker outcome container ID must be text or None")
+    if outcome.command_started is not None and type(outcome.command_started) is not bool:
+        raise ValueError("Docker command-start evidence must be a boolean or None")
+    if outcome.exit_code is not None and (
+        isinstance(outcome.exit_code, bool)
+        or not isinstance(outcome.exit_code, int)
+        or outcome.exit_code < 0
+    ):
+        raise ValueError("Docker exit code must be a non-negative integer or None")
+    if outcome.oom_killed is not None and type(outcome.oom_killed) is not bool:
+        raise ValueError("Docker OOM evidence must be a boolean or None")
+    if outcome.attach_terminal_reason is not None and (
+        type(outcome.attach_terminal_reason) is not ProcessTerminalReason
+    ):
+        raise ValueError("Docker attach terminal reason must use the typed enum or None")
+    if outcome.detail is not None and not isinstance(outcome.detail, str):
+        raise ValueError("Docker execution detail must be text or None")
+
+    stdout = _revalidate_captured_stream(outcome.stdout, label="Docker stdout")
+    stderr = _revalidate_captured_stream(outcome.stderr, label="Docker stderr")
+
+    cleanup = outcome.cleanup
+    if type(cleanup) is not DockerCleanupOutcome:
+        raise ValueError("Docker cleanup evidence must use the exact supported type")
+    if type(cleanup.reason) is not DockerCleanupReason:
+        raise ValueError("Docker cleanup reason must use the typed enum")
+    if type(cleanup.attempted) is not bool:
+        raise ValueError("Docker cleanup attempted evidence must be a boolean")
+    if cleanup.confirmed_absent is not None and type(cleanup.confirmed_absent) is not bool:
+        raise ValueError("Docker cleanup absence evidence must be a boolean or None")
+    if cleanup.container_id is not None and not isinstance(cleanup.container_id, str):
+        raise ValueError("Docker cleanup container ID must be text or None")
+    if cleanup.detail is not None and not isinstance(cleanup.detail, str):
+        raise ValueError("Docker cleanup detail must be text or None")
+    canonical_cleanup = DockerCleanupOutcome(
+        reason=cleanup.reason,
+        attempted=cleanup.attempted,
+        confirmed_absent=cleanup.confirmed_absent,
+        container_id=cleanup.container_id,
+        detail=cleanup.detail,
+    )
+
+    limitations = outcome.capability_limitations
+    if (
+        type(limitations) is not tuple
+        or any(type(item) is not DockerCapabilityLimitation for item in limitations)
+        or limitations != LOCAL_DOCKER_CAPABILITY_LIMITATIONS
+    ):
+        raise ValueError(
+            "Docker capability limitations must contain the complete ordered "
+            "local-Docker limitation set as typed enum values"
+        )
+
+    return DockerExecutionOutcome(
+        terminal_reason=outcome.terminal_reason,
+        image_id=outcome.image_id,
+        container_name=outcome.container_name,
+        container_id=outcome.container_id,
+        command_started=outcome.command_started,
+        exit_code=outcome.exit_code,
+        oom_killed=outcome.oom_killed,
+        stdout=stdout,
+        stderr=stderr,
+        attach_terminal_reason=outcome.attach_terminal_reason,
+        cleanup=canonical_cleanup,
+        capability_limitations=limitations,
+        detail=outcome.detail,
+    )
+
+
+def _revalidate_captured_stream(stream: CapturedStream, *, label: str) -> CapturedStream:
+    if type(stream) is not CapturedStream:
+        raise ValueError(f"{label} must use the exact captured-stream type")
+    if not isinstance(stream.data, bytes):
+        raise ValueError(f"{label} data must be exact bytes")
+    if (
+        isinstance(stream.total_bytes, bool)
+        or not isinstance(stream.total_bytes, int)
+        or stream.total_bytes < len(stream.data)
+    ):
+        raise ValueError(f"{label} total bytes are invalid")
+    if type(stream.truncated) is not bool:
+        raise ValueError(f"{label} truncation evidence must be a boolean")
+    if stream.truncated != (stream.total_bytes > len(stream.data)):
+        raise ValueError(f"{label} truncation does not match retained and total bytes")
+    return CapturedStream(
+        data=stream.data,
+        total_bytes=stream.total_bytes,
+        truncated=stream.truncated,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -643,7 +764,7 @@ def execute_in_local_docker(
         stderr=_empty_stream() if attach_result is None else attach_result.stderr,
         attach_terminal_reason=None if attach_result is None else attach_result.terminal_reason,
         cleanup=cleanup,
-        capability_limitations=_CAPABILITY_LIMITATIONS,
+        capability_limitations=LOCAL_DOCKER_CAPABILITY_LIMITATIONS,
         detail=detail,
     )
 
@@ -1417,7 +1538,7 @@ def _prestart_outcome(
             attempted=False,
             confirmed_absent=None,
         ),
-        capability_limitations=_CAPABILITY_LIMITATIONS,
+        capability_limitations=LOCAL_DOCKER_CAPABILITY_LIMITATIONS,
         detail=detail,
     )
 

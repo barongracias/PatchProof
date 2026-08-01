@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -9,9 +10,11 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from pydantic import ValidationError
 
 from patchproof.artifacts import ArtifactReference, LocalArtifactStore
 from patchproof.sandbox.docker import (
+    LOCAL_DOCKER_CAPABILITY_LIMITATIONS,
     DockerCapabilityLimitation,
     DockerCleanupOutcome,
     DockerCleanupReason,
@@ -193,6 +196,8 @@ class FakeExporter:
     candidate: PatchCandidate
     reject_junit: bool = False
     fail_quarantine: bool = False
+    manifest_bytes_override: bytes | None = None
+    metadata_updates: dict[str, object] = field(default_factory=dict)
     roles: list[WorkspaceRole] = field(default_factory=list)
     leases: list[FakeLease] = field(default_factory=list)
 
@@ -205,10 +210,14 @@ class FakeExporter:
         sequence = len(self.roles)
         path = self.root / f"execution-{sequence}"
         path.mkdir(mode=0o700)
-        content = canonical_json_bytes(WorkspaceContentManifest(entries=()))
+        content = (
+            canonical_json_bytes(WorkspaceContentManifest(entries=()))
+            if self.manifest_bytes_override is None
+            else self.manifest_bytes_override
+        )
         candidate_id = self.candidate.candidate_id if role is WorkspaceRole.CANDIDATE else None
         patch_hash = self.candidate.patch_hash if role is WorkspaceRole.CANDIDATE else None
-        export_policy = WorkspaceExportPolicy(policy_version="test-export-v1")
+        export_policy = WorkspaceExportPolicy(policy_version="test-export-v2")
         metadata = ExecutionWorkspaceExportMetadata(
             schema_version="1",
             created_at=NOW,
@@ -229,9 +238,11 @@ class FakeExporter:
             total_content_bytes=0,
             maximum_depth=0,
             policy=export_policy,
-            policy_version="test-export-v1",
+            policy_version="test-export-v2",
             policy_hash=canonical_model_digest(export_policy),
         )
+        if self.metadata_updates:
+            metadata = metadata.model_copy(update=self.metadata_updates)
         lease = FakeLease(
             runtime=RuntimeExecutionWorkspaceHandle(
                 workspace_id=f"execution-{sequence}",
@@ -263,6 +274,8 @@ class FakeDockerClient:
 class FakeExecutor:
     cleanup_reason: DockerCleanupReason = DockerCleanupReason.CONFIRMED_ABSENT
     raise_on_call: int | None = None
+    tamper_capability_limitations: bool = False
+    tamper_cleanup_evidence: bool = False
     requests: list[DockerExecutionRequest] = field(default_factory=list)
 
     def __call__(
@@ -274,7 +287,7 @@ class FakeExecutor:
         if self.raise_on_call == len(self.requests):
             raise RuntimeError("fixture executor failure")
         confirmed_absent = self.cleanup_reason is DockerCleanupReason.CONFIRMED_ABSENT
-        return DockerExecutionOutcome(
+        outcome = DockerExecutionOutcome(
             terminal_reason=DockerTerminalReason.EXITED,
             image_id="sha256:" + ("c" * 64),
             container_name="patchproof-" + ("d" * 32),
@@ -290,8 +303,17 @@ class FakeExecutor:
                 attempted=True,
                 confirmed_absent=confirmed_absent,
             ),
-            capability_limitations=(DockerCapabilityLimitation.WRITABLE_STORAGE_POLLING,),
+            capability_limitations=LOCAL_DOCKER_CAPABILITY_LIMITATIONS,
         )
+        if self.tamper_capability_limitations:
+            object.__setattr__(
+                outcome,
+                "capability_limitations",
+                (DockerCapabilityLimitation.WRITABLE_STORAGE_POLLING,),
+            )
+        if self.tamper_cleanup_evidence:
+            object.__setattr__(outcome.cleanup, "attempted", False)
+        return outcome
 
 
 def _task_and_candidate(
@@ -479,7 +501,7 @@ def _acquisition(task: LoadedTaskManifest, tmp_path: Path) -> RepositoryAcquisit
         policy_hash=canonical_model_digest(policy),
         git_version=metadata.git_version,
         terminal_state="succeeded",
-        terminal_stage="completed",
+        terminal_stage="complete",
         cleanup_disposition="retained",
         commands=(),
         success_metadata_hash=canonical_model_digest(metadata),
@@ -633,6 +655,356 @@ def test_runs_fresh_baseline_then_candidate_and_persists_typed_evidence(
         evidence.materialization_record,
     ):
         assert str(tmp_path).encode() not in store.read(reference, max_bytes=100_000)
+
+
+def test_rejects_validation_bypassing_acquisition_record_before_persistence(
+    tmp_path: Path,
+) -> None:
+    runner, task, candidate, materializer, exporter, _executor, store = _runner(tmp_path)
+    acquisition = _acquisition(task, tmp_path)
+    tampered_attempt = acquisition.attempt.model_copy(
+        update={"started_at": NOW.replace(tzinfo=None)}
+    )
+    tampered = replace(acquisition, attempt=tampered_attempt)
+    blobs_before = tuple((store.root / "blobs").iterdir())
+
+    with pytest.raises(OriginalTestRunError) as captured:
+        runner.run(
+            verification_run=_verification_run(task, candidate),
+            acquisition=tampered,
+            task=task,
+            candidate=candidate,
+        )
+
+    assert captured.value.kind is OriginalTestRunFailureKind.INPUT_BINDING_MISMATCH
+    assert "strict revalidation" in captured.value.detail
+    assert tuple((store.root / "blobs").iterdir()) == blobs_before
+    assert materializer.materialize_calls == 0
+    assert not exporter.leases
+
+
+def test_rejects_noncanonical_successful_acquisition_stage_before_persistence(
+    tmp_path: Path,
+) -> None:
+    runner, task, candidate, materializer, exporter, _executor, store = _runner(tmp_path)
+    acquisition = _acquisition(task, tmp_path)
+    tampered = replace(
+        acquisition,
+        attempt=acquisition.attempt.model_copy(update={"terminal_stage": "completed"}),
+    )
+    blobs_before = tuple((store.root / "blobs").iterdir())
+
+    with pytest.raises(OriginalTestRunError) as captured:
+        runner.run(
+            verification_run=_verification_run(task, candidate),
+            acquisition=tampered,
+            task=task,
+            candidate=candidate,
+        )
+
+    assert captured.value.kind is OriginalTestRunFailureKind.INPUT_BINDING_MISMATCH
+    assert "strict revalidation" in captured.value.detail
+    assert tuple((store.root / "blobs").iterdir()) == blobs_before
+    assert materializer.materialize_calls == 0
+    assert not exporter.leases
+
+
+@pytest.mark.parametrize(
+    "manifest_bytes",
+    [
+        b"not JSON",
+        canonical_json_bytes(WorkspaceContentManifest(entries=())) + b"\n",
+    ],
+)
+def test_rejects_invalid_or_noncanonical_export_manifest_before_execution(
+    tmp_path: Path,
+    manifest_bytes: bytes,
+) -> None:
+    runner, task, candidate, materializer, exporter, executor, _store = _runner(tmp_path)
+    exporter.manifest_bytes_override = manifest_bytes
+
+    with pytest.raises(OriginalTestRunError) as captured:
+        runner.run(
+            verification_run=_verification_run(task, candidate),
+            acquisition=_acquisition(task, tmp_path),
+            task=task,
+            candidate=candidate,
+        )
+
+    assert captured.value.kind is OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED
+    assert "content manifest" in captured.value.detail
+    assert materializer.release_calls == 1
+    assert len(exporter.leases) == 1
+    assert exporter.leases[0].closed
+    assert not executor.requests
+
+
+def test_rejects_unsafe_manifest_path_as_evidence_integrity_failure(
+    tmp_path: Path,
+) -> None:
+    runner, task, candidate, materializer, exporter, executor, _store = _runner(tmp_path)
+    exporter.manifest_bytes_override = json.dumps(
+        {
+            "canonicalization_version": "workspace-content-v1",
+            "entries": [
+                {
+                    "byte_count": 0,
+                    "content_digest": "sha256:" + ("d" * 64),
+                    "git_mode": "100644",
+                    "git_object_id": "e" * 40,
+                    "kind": "regular",
+                    "path": "../escape",
+                }
+            ],
+            "schema_version": "1",
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode()
+
+    with pytest.raises(OriginalTestRunError) as captured:
+        runner.run(
+            verification_run=_verification_run(task, candidate),
+            acquisition=_acquisition(task, tmp_path),
+            task=task,
+            candidate=candidate,
+        )
+
+    assert captured.value.kind is OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED
+    assert "content manifest failed strict validation" in captured.value.detail
+    assert materializer.release_calls == 1
+    assert exporter.leases[0].closed
+    assert not executor.requests
+
+
+@pytest.mark.parametrize(
+    ("metadata_field", "metadata_value", "expected_detail"),
+    [
+        ("content_manifest_byte_count", 1, "byte count"),
+        ("workspace_digest", "sha256:" + ("f" * 64), "digest"),
+    ],
+)
+def test_rejects_manifest_identity_mismatch_before_persistence(
+    tmp_path: Path,
+    metadata_field: str,
+    metadata_value: object,
+    expected_detail: str,
+) -> None:
+    runner, task, candidate, materializer, exporter, executor, store = _runner(tmp_path)
+    content = canonical_json_bytes(WorkspaceContentManifest(entries=()))
+    exporter.manifest_bytes_override = content
+    if metadata_field == "content_manifest_byte_count":
+        metadata_value = len(content) + 1
+    exporter.metadata_updates[metadata_field] = metadata_value
+    content_blob = store.root / "blobs" / sha256_digest(content).removeprefix("sha256:")
+
+    with pytest.raises(OriginalTestRunError) as captured:
+        runner.run(
+            verification_run=_verification_run(task, candidate),
+            acquisition=_acquisition(task, tmp_path),
+            task=task,
+            candidate=candidate,
+        )
+
+    assert captured.value.kind is OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED
+    assert expected_detail in captured.value.detail
+    assert not content_blob.exists()
+    assert materializer.release_calls == 1
+    assert exporter.leases[0].closed
+    assert not executor.requests
+
+
+def test_rejects_manifest_over_recorded_parse_cap_before_parsing_or_persistence(
+    tmp_path: Path,
+) -> None:
+    runner, task, candidate, materializer, exporter, executor, store = _runner(tmp_path)
+    content = b"not JSON"
+    policy = WorkspaceExportPolicy(
+        policy_version="test-export-v2",
+        max_manifest_bytes=1,
+    )
+    exporter.manifest_bytes_override = content
+    exporter.metadata_updates.update(
+        policy=policy,
+        policy_hash=canonical_model_digest(policy),
+    )
+    content_blob = store.root / "blobs" / sha256_digest(content).removeprefix("sha256:")
+
+    with pytest.raises(OriginalTestRunError) as captured:
+        runner.run(
+            verification_run=_verification_run(task, candidate),
+            acquisition=_acquisition(task, tmp_path),
+            task=task,
+            candidate=candidate,
+        )
+
+    assert captured.value.kind is OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED
+    assert "manifest-byte policy" in captured.value.detail
+    assert not content_blob.exists()
+    assert materializer.release_calls == 1
+    assert exporter.leases[0].closed
+    assert not executor.requests
+
+
+@pytest.mark.parametrize(
+    "aggregate_field",
+    [
+        "file_count",
+        "directory_count",
+        "executable_file_count",
+        "symlink_count",
+        "total_content_bytes",
+        "maximum_depth",
+    ],
+)
+def test_rejects_export_metadata_aggregate_mismatch_before_execution(
+    tmp_path: Path,
+    aggregate_field: str,
+) -> None:
+    runner, task, candidate, materializer, exporter, executor, _store = _runner(tmp_path)
+    exporter.metadata_updates[aggregate_field] = 1
+
+    with pytest.raises(OriginalTestRunError) as captured:
+        runner.run(
+            verification_run=_verification_run(task, candidate),
+            acquisition=_acquisition(task, tmp_path),
+            task=task,
+            candidate=candidate,
+        )
+
+    assert captured.value.kind is OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED
+    assert "does not match its content manifest" in captured.value.detail
+    assert materializer.release_calls == 1
+    assert exporter.leases[0].closed
+    assert not executor.requests
+
+
+def test_rejects_validation_bypassing_export_metadata_copy_before_execution(
+    tmp_path: Path,
+) -> None:
+    runner, task, candidate, materializer, exporter, executor, _store = _runner(tmp_path)
+    exporter.metadata_updates["created_at"] = NOW.replace(tzinfo=None)
+
+    with pytest.raises(OriginalTestRunError) as captured:
+        runner.run(
+            verification_run=_verification_run(task, candidate),
+            acquisition=_acquisition(task, tmp_path),
+            task=task,
+            candidate=candidate,
+        )
+
+    assert captured.value.kind is OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED
+    assert "metadata failed strict revalidation" in captured.value.detail
+    assert materializer.release_calls == 1
+    assert exporter.leases[0].closed
+    assert not executor.requests
+
+
+def test_rejects_validation_bypassing_executor_limitation_set(
+    tmp_path: Path,
+) -> None:
+    executor = FakeExecutor(tamper_capability_limitations=True)
+    runner, task, candidate, materializer, exporter, _executor, store = _runner(
+        tmp_path,
+        executor=executor,
+    )
+
+    with pytest.raises(OriginalTestRunError) as captured:
+        runner.run(
+            verification_run=_verification_run(task, candidate),
+            acquisition=_acquisition(task, tmp_path),
+            task=task,
+            candidate=candidate,
+        )
+
+    assert captured.value.kind is OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED
+    assert "strict revalidation" in captured.value.detail
+    assert materializer.release_calls == 1
+    assert exporter.leases[0].quarantined
+    assert not exporter.leases[0].closed
+    assert captured.value.retained_workspace is exporter.leases[0]
+    assert captured.value.evidence_index is not None
+    attempt = OriginalTestAttemptRecord.model_validate_json(
+        store.read(captured.value.evidence_index, max_bytes=100_000)
+    )
+    assert attempt.state == "failed"
+    assert len(attempt.entries) == 1
+    assert attempt.entries[0].execution_record is None
+    assert (
+        attempt.entries[0].execution_workspace_disposition
+        is ExecutionWorkspaceDisposition.QUARANTINED
+    )
+
+
+def test_rejects_invalid_cleanup_evidence_before_choosing_workspace_disposition(
+    tmp_path: Path,
+) -> None:
+    executor = FakeExecutor(tamper_cleanup_evidence=True)
+    runner, task, candidate, materializer, exporter, _executor, _store = _runner(
+        tmp_path,
+        executor=executor,
+    )
+
+    with pytest.raises(OriginalTestRunError) as captured:
+        runner.run(
+            verification_run=_verification_run(task, candidate),
+            acquisition=_acquisition(task, tmp_path),
+            task=task,
+            candidate=candidate,
+        )
+
+    assert captured.value.kind is OriginalTestRunFailureKind.EVIDENCE_INTEGRITY_FAILED
+    assert "strict revalidation" in captured.value.detail
+    assert materializer.release_calls == 1
+    assert len(exporter.leases) == 1
+    assert exporter.leases[0].quarantined
+    assert not exporter.leases[0].closed
+    assert captured.value.retained_workspace is exporter.leases[0]
+
+
+def test_attempt_record_rejects_incomplete_running_history(tmp_path: Path) -> None:
+    runner, task, candidate, _materializer, _exporter, _executor, _store = _runner(tmp_path)
+    evidence = runner.run(
+        verification_run=_verification_run(task, candidate),
+        acquisition=_acquisition(task, tmp_path),
+        task=task,
+        candidate=candidate,
+    )
+    incomplete = evidence.attempt.entries[0].model_copy(
+        update={"execution_record": None, "test_record": None}
+    )
+    tampered = evidence.attempt.model_copy(
+        update={
+            "state": "running",
+            "failure_kind": None,
+            "failure_sequence": None,
+            "entries": (incomplete,),
+        }
+    )
+
+    with pytest.raises(ValidationError, match="complete removed"):
+        OriginalTestAttemptRecord.model_validate(tampered.model_dump(mode="python", warnings=False))
+
+
+def test_attempt_record_rejects_gap_before_failed_sequence(tmp_path: Path) -> None:
+    runner, task, candidate, _materializer, _exporter, _executor, _store = _runner(tmp_path)
+    evidence = runner.run(
+        verification_run=_verification_run(task, candidate),
+        acquisition=_acquisition(task, tmp_path),
+        task=task,
+        candidate=candidate,
+    )
+    tampered = evidence.attempt.model_copy(
+        update={
+            "state": "failed",
+            "failure_kind": OriginalTestRunFailureKind.EXECUTOR_FAILED.value,
+            "failure_sequence": 1,
+            "entries": (),
+        }
+    )
+
+    with pytest.raises(ValidationError, match="stop at or immediately before"):
+        OriginalTestAttemptRecord.model_validate(tampered.model_dump(mode="python", warnings=False))
 
 
 def test_rejected_junit_inode_is_inconclusive_not_a_terminal_prose_pass(tmp_path: Path) -> None:

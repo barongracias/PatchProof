@@ -412,6 +412,8 @@ class RepositoryAcquisitionAttempt(BaseModel):
                 raise ValueError("successful attempts cannot contain failure state")
             if self.cleanup_disposition != "retained" or self.success_metadata_hash is None:
                 raise ValueError("successful attempts must retain referenced acquisition metadata")
+            if self.terminal_stage != "complete":
+                raise ValueError("successful attempts require terminal stage 'complete'")
         else:
             if self.failure_kind is None or self.success_metadata_hash is not None:
                 raise ValueError("failed attempts require a failure kind and no success metadata")

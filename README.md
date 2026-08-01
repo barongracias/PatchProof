@@ -9,7 +9,9 @@ verification report with a calibrated patch-risk assessment.
 > records, safe manifest loading, canonical hashing, content-addressed local blobs, curated HTTPS Git
 > acquisition, isolated exact patch application, tracked-content execution export, constrained
 > local-Docker orchestration, bounded pytest JUnit parsing, and a typed baseline/candidate evidence
-> path are implemented. The production acquisition path is covered with a fake Git runner, real-Git
+> path are implemented. Canonical run construction records can also be durably created, reloaded,
+> and committed once to an orderly completed or failed state through a local known-run store. The
+> production acquisition path is covered with a fake Git runner, real-Git
 > workspace integration uses a test-only local provider, and Docker lifecycle tests use an
 > adversarial fake client. The opt-in live-Docker tests have not run because no approved
 > digest-pinned fixture image is locally available, so Phase 1 and its repeatability/adversarial gate
@@ -19,20 +21,23 @@ verification report with a calibrated patch-risk assessment.
 
 ## Intended workflow
 
-1. Ingest a versioned task manifest containing an issue, repository, and base commit.
-2. Register a candidate patch and optional agent run, then create a verification run with complete
-   provenance.
-3. Reproduce and test the baseline and patched repository in an isolated environment.
-4. Construct issue-conditioned context and behavioural claims.
-5. Run deterministic checks first, then explicitly configured model-assisted verification.
-6. Aggregate findings into a calibrated risk assessment and evidence-backed report.
-7. Persist raw artefacts and structured experiment metadata for reproduction and comparison.
+1. **Inputs.** Validate the task, candidate patch, and optional agent-run provenance.
+2. **Prepare.** Acquire the exact base, materialise isolated states, and freeze execution inputs.
+3. **Baseline.** Run declared tests against fresh base exports and retain bounded evidence.
+4. **Candidate.** Apply the exact patch and run the same tests against fresh candidate exports.
+5. **Verification.** Add configured deterministic and, later, model-assisted checks.
+6. **Assessment.** Aggregate available findings under a versioned policy that may abstain.
+7. **Report.** Render a concise static summary with opt-in links to detailed evidence.
 
 The current internal vertical slice can acquire and materialise a pinned base, apply exact candidate
 patch bytes, export a fresh `.git`-free tracked tree for each declared pytest command, and record
-baseline/candidate Docker and JUnit evidence. There is not yet a public end-to-end CLI for that path,
-and no live Docker execution has been measured in the current repository state. The implementation
-does not decide whether a patch is correct.
+baseline/candidate Docker and JUnit evidence. It can persist the canonical start bundle before
+execution and one orderly terminal record afterward, validating the identity-bearing evidence graph
+when a batch or partial-attempt root is present. It does not yet resume after a process crash, repair
+stale running records, coordinate shared writers, or provide a complete transitive artefact
+inventory. There is not yet a public end-to-end CLI for that path, and no live Docker execution has
+been measured in the current repository state. The implementation does not decide whether a patch
+is correct.
 
 ## Scope and non-goals
 
@@ -129,7 +134,7 @@ uv run ruff format .
 
 - Close Phase 1 with a locally available pinned fixture image, measured live-Docker adversarial and
   repeatability runs, production-HTTPS integration evidence, and the remaining public orchestration
-  and security gates.
+  and security gates, including crash/recovery policy for durable runs.
 - Add one patch-producing agent adapter with a normalised, loss-aware trajectory format.
 - Curate a provenance-complete candidate patch corpus.
 - Add edit-integrity, regression, strengthened-test, mutation, and trace verification modules.

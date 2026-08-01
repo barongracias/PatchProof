@@ -7,6 +7,16 @@ pytest evidence capture. This document still describes minimum requirements, not
 a claim that every control is implemented. No live Docker container execution has
 yet been measured against an approved locally available pinned image.
 
+The bounded verification-run store uses owner-only directories and anchors,
+no-follow size-limited reads, immutable content-addressed child records, canonical
+duplicate-key-safe JSON, fsync, and atomic no-replace start/final publication.
+Those controls protect orderly local integrity against torn writes and accidental
+replacement. They do not authenticate evidence, defend against a malicious
+same-UID host process, coordinate multiple control-plane writers, or recover a run
+after process failure. Interruption between no-replace link publication and
+pending-link cleanup can leave an anchor deliberately unreadable because of its
+extra hard link; no automatic repair currently decides that state is safe.
+
 ## Security position
 
 PatchProof executes repositories, dependencies, candidate patches, existing tests,
@@ -158,7 +168,10 @@ unsafe symlinks. It copies only regular files and symlinks into a fresh `0700` t
 normalising regular-file permissions to owner-only while preserving Git's
 executable bit. Symlinks must resolve lexically through tracked files or
 directories without escaping or cycling. The output is rewalked and hashed into a
-host-path-free canonical content manifest before use.
+host-path-free canonical content manifest before use. Workspace-export policy
+version 2 persists the serialized-manifest byte ceiling, capped at 64 MiB; the
+runner verifies the exact byte count, digest, recorded ceiling, and verifier
+safety ceiling before parsing or persisting injected manifest bytes.
 
 ### Network access
 
@@ -415,6 +428,12 @@ repository-controlled HTML as trusted report markup.
 Every extracted artefact has a declared type, size limit, digest, producer and
 relative logical name. Reject links and unexpected file types. The run manifest
 distinguishes raw, sanitised and rendered forms and provides integrity checks.
+
+The implemented run-store manifest is narrower than that final requirement: it is
+an identity-bearing root graph, not a complete flat inventory. It revalidates the
+typed acquisition, materialisation, export, attempt/batch, execution, and test
+records reachable from its original-test root, while retention and a complete
+transitive inventory remain unresolved in Q-008.
 
 The MVP default retention proposal is 30 days for raw logs/trajectories and 90 days
 for sanitised metadata/reports in local experiments, subject to repository licence,

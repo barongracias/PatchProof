@@ -5,7 +5,8 @@ Status: authoritative MVP contracts. Strict Phase 1 records now cover
 acquisition attempts and success metadata, base/candidate workspace identity,
 tracked-content export metadata and manifests, `ExecutionResult`, `TestResult`,
 the runner-owned `OriginalTestHarnessConfiguration`,
-`VerificationInputIdentity`, and the paired original-test batch index. The
+`VerificationInputIdentity`, the paired original-test batch index, and bounded
+verification-run start/manifest/finalisation records. The
 conceptual contracts remain broader
 than the implemented execution slice and still guide additive schema work; they
 do not prescribe a database schema or large class hierarchy.
@@ -265,6 +266,9 @@ manifest identity, exact base commit and source tree/index identity, optional
 candidate/patch identity, the full logical export policy plus its validated
 hash/version, exporter version, UTC creation time, manifest byte count, and
 file/directory/executable/symlink/byte/depth aggregates. It contains no host path.
+Workspace-export policy version 2 includes the exact serialized-manifest byte
+ceiling, bounded by the verifier-wide 64 MiB safety maximum, so consumers can
+reject oversized manifest bytes before JSON parsing or persistence.
 The execution path and descriptor/inode tokens are runtime-only and remain under
 the execution workspace manager's explicit cleanup ownership.
 
@@ -336,14 +340,17 @@ findings, risk assessment, and report, and is distinct from both a patch-produci
   seeds used by model-dependent modules;
 - `started_at`, terminal timestamp when known, duration when terminal, run status,
   and stopping or failure reason;
-- append-only references to child execution, test, finding, risk-assessment,
-  report, and artefact-manifest records as they become available.
+- references to child execution, test, finding, risk-assessment, report, and
+  artefact-manifest records. The implemented bounded store writes the available
+  execution/test/manifest IDs in one terminal snapshot; incremental append is a
+  future contract.
 
 **Optional fields**
 
 - source `agent_run_id` and trajectory-analysis configuration;
-- parent `experiment_run_id`, resume/checkpoint lineage, attempt records, model
-  usage and cost, human intervention, and capability warnings;
+- parent `experiment_run_id`, model usage and cost, human intervention, and
+  capability warnings;
+- future resume/checkpoint lineage and attempt records;
 - final `risk_assessment_id` and `report_id` when those stages complete.
 
 **Identity and hashing.** `verification_run_id` identifies an invocation and is
@@ -358,14 +365,15 @@ records without either version field remain loadable for compatibility, but thei
 hashes are untrusted and they cannot enter the runner construction boundary.
 Unknown or partially present identity versions are rejected.
 
-**Provenance.** Preserve the effective redacted configuration, source revision,
-host capability summary, every child terminal state, resume history, and artefact
-manifest. An incomplete run remains queryable and must not be mistaken for an
-absent run.
+**Provenance target.** Preserve the effective redacted configuration, source
+revision, host capability summary, every child terminal state, any future resume
+history, and artefact manifest. An incomplete run must remain distinguishable from
+an absent run.
 
-**Serialisation and versioning.** Canonical JSON plus an append-only attempt or
-state-transition ledger. Finalisation validates referenced records and writes
-atomically; resuming never rewrites earlier attempts.
+**Implemented serialisation and versioning.** Canonical JSON plus immutable
+content-addressed records, one start anchor, and at most one orderly final anchor.
+Finalisation validates indexed records and publishes atomically. An append-only
+state-transition ledger, checkpoints, and resume history are deferred.
 
 ## `OriginalTestHarnessConfiguration` and `VerificationInputIdentity`
 
@@ -408,9 +416,13 @@ dirty is rejected; actual Git cleanliness is not yet measured at this boundary.
 workspace-runtime/export, cleanup, Docker-control, or trusted-executable settings
 hidden behind injected services. Verifier-source cleanliness and tool versions
 are also asserted inputs until trusted collectors exist. Existing component evidence retains those facts
-where supported. Their cross-record binding, durable run persistence, atomic
-finalisation, and migration remain part of Q-008; no current code should claim
-full harness repeatability from the runner-owned hash alone.
+where supported. The bounded local run store now persists both preimages before
+execution and validates their cross-record bindings against the identity-bearing
+original-test graph during one orderly finalisation. Checkpoints, crash
+resume/recovery, stale-running repair, shared writers, migration, retention,
+discovery indexing, and a complete transitive artefact inventory remain part of
+Q-008; no current code should claim full harness repeatability from the
+runner-owned hash alone.
 
 **Human-facing projection.** Future renderers must derive `Inputs`, `Prepare`, `Baseline`,
 `Candidate`, `Verification`, `Assessment`, and `Report` stages from the run and
@@ -602,12 +614,55 @@ uses a fresh export. Cardinality validation prevents a partially indexed batch
 from appearing complete. `OriginalTestAttemptRecord` is written before execution,
 updated after every command, and finalised as succeeded or failed. Each entry
 indexes an export and, when recording completed, its execution/test records. Typed
-mid-batch failures carry the latest failed attempt-record reference, including a
-partial export when execution did not start. A final batch-persistence failure
-likewise emits and returns a complete failed attempt record instead of exposing the
-earlier success record as its evidence index. This does not replace the unresolved
-global run index or crash-recovery protocol in Q-008. Batch presence alone does not
-mean the tests passed or that the verification run is terminal.
+mid-batch failures carry the latest durable attempt-record reference, including a
+partial export when execution did not start. The record is failed when fallback
+persistence succeeds; if that write also fails it can remain the preceding running
+record. A final batch-persistence failure likewise prefers a complete failed
+attempt record but can fall back to the preceding successful record. The bounded
+lifecycle store can attach that known record to one orderly failed transition, but
+it does not provide checkpoint discovery or a crash-recovery protocol. Batch
+presence alone does not mean the tests passed or that the verification run is
+terminal.
+
+## Durable verification-run store records
+
+**Purpose.** `VerificationRunStartRecord`, `VerificationRunArtifactManifest`, and
+`VerificationRunFinalizationRecord` provide a bounded local lifecycle boundary
+without coupling persistence to `OriginalTestRunner`.
+
+`start.json` is the discovery anchor for the exact canonical
+`OriginalTestHarnessConfiguration`, `VerificationInputIdentity`, and running
+`VerificationRun` records. `final.json`, when present, binds that start-anchor
+hash to one root manifest and one terminal run record. The manifest repeats the
+run/task/candidate/base/patch identity, lists the three construction references,
+records a complete batch, partial attempt, or absence of a durable evidence root,
+and carries the exact execution/test IDs exposed by the terminal run.
+
+Reload uses bounded duplicate-key-safe canonical JSON, content digest and byte
+count checks, strict model revalidation, and cross-record binding. For indexed
+original-test evidence it validates the identity-bearing graph: acquisition
+attempt/metadata, materialisation, export metadata/content manifests,
+attempt/batch indexes, and paired execution/test records. The root manifest is
+not a complete flat inventory of all transitively referenced raw bytes.
+The start bundle records task and candidate identities/hashes rather than rooting
+canonical task-manifest and candidate records of its own, so it is not yet a
+self-contained reproducibility bundle.
+Integrity hashing does not authenticate the producer or defend against a
+malicious process with the same host UID.
+
+One final anchor represents one orderly `running -> completed|failed` transition.
+`completed` means the bounded workflow finished, including when candidate tests
+failed; it is not a correctness verdict. A failed transition records a typed
+lifecycle/infrastructure failure and may reference a complete batch, a partial
+attempt, or no durable original-test index.
+
+**Deferred semantics.** The store loads only a known run ID and assumes one active
+control-plane process per artefact root. It does not implement checkpoints,
+process-crash resume/recovery, stale-running repair, concurrent-writer locking,
+migrations, retention/garbage collection, discovery indexing, full orchestration,
+or a complete transitive artefact inventory. A crash before final-anchor
+publication, after start publication has returned, leaves the durable start record
+in `running`.
 
 ## `VerificationFinding`
 

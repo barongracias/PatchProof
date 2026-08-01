@@ -819,6 +819,7 @@ def test_successful_attempt_records_host_path_free_policy_and_command_evidence(
     assert outcome.error is None
     assert outcome.acquired_repository is not None
     assert outcome.attempt.terminal_state == "succeeded"
+    assert outcome.attempt.terminal_stage == "complete"
     assert outcome.attempt.duration_ms == 123
     assert outcome.attempt.git_version == "git version 2.45.2"
     assert outcome.attempt.cleanup_disposition == "retained"
@@ -843,6 +844,12 @@ def test_successful_attempt_records_host_path_free_policy_and_command_evidence(
     assert str(tmp_path) not in str(persisted)
     assert "/usr/bin/git" not in str(persisted)
     assert REPOSITORY_URL not in str(persisted)
+
+    invalid_stage = outcome.attempt.model_copy(update={"terminal_stage": "completed"})
+    with pytest.raises(ValueError, match="terminal stage 'complete'"):
+        type(outcome.attempt).model_validate(
+            invalid_stage.model_dump(mode="python", warnings=False)
+        )
 
 
 def test_failed_post_clone_attempt_removes_destination_and_retains_only_output_digest(

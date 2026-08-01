@@ -8,7 +8,11 @@ The current phase is **Phase 1: repository and deterministic execution foundatio
 inputs and local artefact primitives are implemented alongside curated public-HTTPS Git acquisition,
 isolated exact patch application, deterministic tracked-entry export into fresh `.git`-free trees,
 constrained local-Docker lifecycle orchestration, bounded pytest JUnit parsing, and a typed retained
-baseline/candidate evidence path. Phase 1 is still in progress: production HTTPS acquisition has only
+baseline/candidate evidence path. A bounded local store now persists and reloads canonical run
+construction records and one orderly completed or failed transition for a known run ID. It does not
+provide checkpoints, process-crash recovery, shared-writer coordination, discovery indexes,
+migrations, retention, or a complete transitive artefact inventory. Phase 1 is still in progress:
+production HTTPS acquisition has only
 fake-runner coverage, actual-Git integration uses a test-only local provider, no approved pinned local
 image has been available for the opt-in live-Docker tests, and the repeatability/adversarial exit gate
 and public end-to-end CLI remain open. Documents may describe later planned capabilities; current

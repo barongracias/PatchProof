@@ -143,8 +143,12 @@ the first release.
 
 **Status:** Open  
 **Partial decision:** [ADR-015](13_DECISION_LOG.md#adr-015--canonical-task-input-identity-version-1)
-freezes the first task-input canonicalization and hashing algorithm. Exact run-directory finalization,
-retention operations, migrations, concurrency, and the need for a SQLite index remain unresolved.
+freezes the first task-input canonicalization and hashing algorithm.
+[ADR-022](13_DECISION_LOG.md#adr-022--bounded-local-verification-run-lifecycle-store)
+fixes a bounded known-run layout and one orderly terminal commit. Checkpointing,
+process-crash recovery, stale-running repair, retention operations, migrations,
+shared-writer concurrency, discovery, complete transitive inventories, and the need
+for a SQLite index remain unresolved.
 
 The current Phase 1 slice references the pre-existing submitted-patch artefact and
 writes canonical execution/test/batch records plus diff, bounded stdout/stderr
@@ -155,20 +159,29 @@ does not yet embed a materializer/apply-policy version or hash, the complete
 workspace-runtime policy, or its trusted Git executable digest, so that policy
 provenance remains incomplete. The slice also writes an incremental attempt index
 and returns the latest durable reference on typed mid-batch failure. Those records
-are host-path-free and content-identified, but they are not a decision on the final
-run-directory layout, cross-process coordination, recovery protocol, migration
-tooling, or index.
+are host-path-free and content-identified. ADR-022 fixes their bounded known-run
+anchor layout and orderly atomic publication protocol; checkpoint/recovery,
+retention/migration, broader inventory, and optional-index layouts remain open.
 
 ADR-021 adds canonical runner-owned configuration and verification-input preimages
 plus a factory that derives both hashes and rejects raw-run use at the
-`OriginalTestRunner` boundary. The records are not yet written through a durable
-run store, and the configuration deliberately does not attest to policies hidden
-behind injected acquisition, workspace, export, cleanup, or Docker-control
-services. Q-008 therefore remains open.
+`OriginalTestRunner` boundary. ADR-022 adds a separate local store that writes those
+records before execution, reloads them by a known run ID, validates the
+identity-bearing original-test evidence graph when a durable root is supplied,
+and publishes exactly one orderly completed or failed final anchor. The
+configuration still does not attest to
+policies hidden behind injected acquisition, workspace, cleanup, or Docker-control
+services when their records omit those facts. The store has no checkpoint,
+crash-resume, stale-run repair, shared-writer, migration, retention, discovery, or
+complete transitive-inventory protocol, and its start bundle identifies rather
+than independently roots the canonical task and candidate records. Q-008
+therefore remains open.
 
 **Accepted boundary:** ADR-006 fixes local versioned files as canonical and permits
-only a rebuildable SQLite index; this question covers the exact file schemas,
-layout, atomic-write protocol, and whether the optional index is needed.  
+only a rebuildable SQLite index; ADR-022 fixes the bounded start/final file schemas,
+layout, and atomic-write protocol. This question now covers extension schemas and
+layouts for checkpoint/recovery, retention/migration, complete inventories, and
+whether the optional index is needed.
 **Why it matters:** Storage affects reproducibility, append safety, schema
 migration, large artefacts, inspection, concurrent writes, queries, and whether
 published result bundles remain usable without a service.  

@@ -10,6 +10,7 @@ import pytest
 
 from patchproof.artifacts import LocalArtifactStore
 from patchproof.sandbox.docker import (
+    LOCAL_DOCKER_CAPABILITY_LIMITATIONS,
     DockerCapabilityLimitation,
     DockerCleanupOutcome,
     DockerCleanupReason,
@@ -103,7 +104,7 @@ def _outcome(
             ProcessTerminalReason.EXITED if command_started is not False else None
         ),
         cleanup=cleanup,
-        capability_limitations=(DockerCapabilityLimitation.WRITABLE_STORAGE_POLLING,),
+        capability_limitations=LOCAL_DOCKER_CAPABILITY_LIMITATIONS,
         detail=detail,
     )
 
@@ -215,6 +216,62 @@ def test_records_raw_evidence_and_complete_passing_junit(tmp_path: Path) -> None
     )
     persisted = recorded.execution_result.model_dump(mode="json")
     assert str(tmp_path) not in str(persisted)
+
+
+def test_recorder_rejects_validation_bypassing_docker_limitation_set(
+    tmp_path: Path,
+) -> None:
+    store = LocalArtifactStore(tmp_path / "artifacts")
+    outcome = _outcome()
+    object.__setattr__(
+        outcome,
+        "capability_limitations",
+        (DockerCapabilityLimitation.WRITABLE_STORAGE_POLLING,),
+    )
+
+    with pytest.raises(ValueError, match="complete ordered"):
+        record_docker_test_execution(
+            store=store,
+            context=_context(),
+            outcome=outcome,
+            junit_xml=_junit(),
+        )
+
+    assert not tuple((store.root / "blobs").iterdir())
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["cleanup", "stdout", "terminal_reason", "string_limitations"],
+)
+def test_recorder_strictly_revalidates_the_complete_docker_outcome_before_writes(
+    tmp_path: Path,
+    mutation: str,
+) -> None:
+    store = LocalArtifactStore(tmp_path / "artifacts")
+    outcome = _outcome()
+    if mutation == "cleanup":
+        object.__setattr__(outcome.cleanup, "attempted", False)
+    elif mutation == "stdout":
+        object.__setattr__(outcome.stdout, "total_bytes", -1)
+    elif mutation == "terminal_reason":
+        object.__setattr__(outcome, "terminal_reason", outcome.terminal_reason.value)
+    else:
+        object.__setattr__(
+            outcome,
+            "capability_limitations",
+            tuple(item.value for item in LOCAL_DOCKER_CAPABILITY_LIMITATIONS),
+        )
+
+    with pytest.raises((TypeError, ValueError)):
+        record_docker_test_execution(
+            store=store,
+            context=_context(),
+            outcome=outcome,
+            junit_xml=_junit(),
+        )
+
+    assert not tuple((store.root / "blobs").iterdir())
 
 
 @pytest.mark.parametrize(

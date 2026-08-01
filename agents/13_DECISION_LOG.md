@@ -384,7 +384,10 @@ control workspace is revalidated as the exact clean base; otherwise it is
 infrastructure failure. The exporter preserves `100755` execution and validated
 relative symlinks but rejects special, untracked, unsafe, or changing entries,
 enforces software limits, and persists its complete logical policy with a validated
-hash/version. Runtime handles and host paths never enter persisted evidence.
+hash/version. Workspace-export policy and exporter version 2 add an explicit
+serialized-manifest byte ceiling bounded by a 64 MiB verifier maximum, allowing
+consumers to reject oversized bytes before JSON parsing or persistence. Runtime
+handles and host paths never enter persisted evidence.
 The acquired store remains writable by the same host user, and descriptor/inode
 checks do not protect against every malicious same-UID host process; stronger host
 isolation or read-only mounting remains future work. Production manifests remain
@@ -628,14 +631,74 @@ unknown or partially present versions fail validation.
 
 The configuration intentionally does not claim to describe settings hidden behind
 injected acquisition, workspace-runtime/export, cleanup, Docker-control, or
-trusted-tool services. Their separate evidence, durable preimage persistence,
-trusted source/tool collectors, run-directory layout, atomic lifecycle store, and
-migration remain Q-008 work.
+trusted-tool services. ADR-022 now persists the preimages and defines a bounded
+known-run layout with one atomic orderly finalisation. Separate opaque-service
+evidence, trusted source/tool collectors, checkpoints, crash recovery,
+shared-writer coordination, migration, retention, and discovery remain Q-008 work.
 Phase 1 therefore remains in progress.
 
-**Conditions for revisiting:** A durable run store defines migration and
-finalisation; opaque services expose independently verifiable policy records; or
-dirty verifier trees gain a canonical, secret-safe content identity.
+**Conditions for revisiting:** The store adds migration or recovery; opaque
+services expose independently verifiable policy records; or dirty verifier trees
+gain a canonical, secret-safe content identity.
+
+## ADR-022 — Bounded local verification-run lifecycle store
+
+**Decision:** Persist each new Phase 1 verification invocation through a separate
+`LocalVerificationRunStore`. Before execution it publishes one canonical
+`start.json` anchor for the content-addressed harness configuration,
+verification-input identity, and running run record. After an orderly outcome it
+may publish exactly one `final.json` anchor binding the start hash to a root
+manifest and a completed or failed run record. Finalisation strictly reloads the
+identity-bearing original-test graph, when one is supplied, and validates its run,
+task, candidate, environment, harness, workspace-role, and execution/test
+bindings. A failed lifecycle may have no durable original-test root.
+
+**Status:** Accepted
+
+**Date:** 2026-07-29
+
+**Context:** ADR-021 made run construction hashes reproducible but left the
+preimages only in memory. Original-test batch and attempt indexes were durable
+content-addressed records, yet no known-run discovery anchor connected them to one
+authoritative lifecycle transition. Treating a successful test batch as an
+implicit terminal run would conflate evidence production, lifecycle persistence,
+and patch correctness.
+
+**Rationale:** Two small no-replace anchors provide a testable persistence boundary
+without embedding storage into the executor or prematurely selecting an event
+ledger, database, migration system, or recovery daemon. Revalidating reachable
+typed evidence before terminal publication prevents a batch, swapped
+baseline/candidate record, or weaker execution policy from being attached to an
+unrelated run. Keeping lifecycle `completed` separate from test status preserves
+the distinction between a workflow finishing and a patch being correct.
+
+**Consequences:** Run-directory names are the SHA-256 of externally known run IDs;
+the unhashed ID remains inside each anchor. Anchors are owner-only, bounded,
+canonical duplicate-key-safe JSON and use no-follow reads, fsync, and atomic
+no-replace publication. Child records remain in the existing content-addressed
+blob store. The root manifest classifies evidence as a complete batch, partial
+attempt, or no durable original-test index and exposes exact execution/test IDs.
+It is an identity-bearing root graph, not a complete flat inventory of every raw
+transitive artefact. Its start records identify the task and candidate by hash but
+do not independently root their canonical records, so this slice is not a
+self-contained reproducibility bundle.
+
+The store is separate from `OriginalTestRunner` and supports one active
+control-plane process per artefact root. `completed` means orderly workflow
+completion even when tests failed; `failed` represents a lifecycle or
+infrastructure failure. Integrity hashes do not authenticate evidence or protect
+against a malicious same-UID host process. Once start publication has returned, a
+later crash before `final.json` leaves a durable running record. Checkpoints,
+crash resume/recovery, stale-running repair,
+shared-writer locking, migrations, retention/garbage collection, discovery
+indexes, full orchestration, and a complete transitive artefact inventory remain
+open in Q-008. A process interruption during the no-replace hard-link publication
+window can leave an extra pending link, causing later reads to fail closed until
+an operator establishes safe recovery. Phase 1 remains in progress.
+
+**Conditions for revisiting:** Measured crash/restart or concurrent-run needs
+justify a transition ledger or locking protocol; migration/retention requirements
+need a richer manifest; or a query workload justifies a rebuildable SQLite index.
 
 ## ADR template
 

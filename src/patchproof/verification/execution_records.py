@@ -10,7 +10,12 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict
 
 from patchproof.artifacts import ArtifactReference, LocalArtifactStore
-from patchproof.sandbox.docker import DockerExecutionOutcome, DockerTerminalReason
+from patchproof.sandbox.docker import (
+    DockerExecutionOutcome,
+    DockerTerminalReason,
+    derive_writable_shm_bytes,
+    revalidate_local_docker_execution_outcome,
+)
 from patchproof.sandbox.models import (
     BaseWorkspace,
     CandidateWorkspace,
@@ -50,6 +55,7 @@ _PRODUCER = "patchproof.execution-recorder@1"
 _PARSER_NAME = "patchproof-pytest-junit"
 _PARSER_VERSION = "1"
 _ALLOWED_ENVIRONMENT_NAMES = frozenset({"PYTHONHASHSEED", "TZ"})
+CONTAINER_CLEANUP_UNVERIFIED_WARNING = "container cleanup was not verified"
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,7 +124,7 @@ class TestExecutionContext:
             raise ValueError("writable tmpfs bytes exceed the sandbox memory limit")
         if self.writable_shm_bytes > self.sandbox.limits.memory_bytes:
             raise ValueError("writable shared-memory bytes exceed the sandbox memory limit")
-        if self.writable_shm_bytes != min(self.writable_tmpfs_bytes, 64 * 1024 * 1024):
+        if self.writable_shm_bytes != derive_writable_shm_bytes(self.writable_tmpfs_bytes):
             raise ValueError("writable shared-memory bytes do not match the Docker allocation")
         if self.workspace.base_commit != self.repository_state.base_commit:
             raise ValueError("test workspace base commit does not match repository state")
@@ -186,6 +192,77 @@ class _TestDefinitionIdentity(BaseModel):
     parser_configuration_hash: str
 
 
+def derive_execution_environment_digest(
+    environment: tuple[tuple[str, str], ...],
+) -> str:
+    """Derive the canonical identity of the exact execution environment values."""
+
+    identity = _EnvironmentIdentity(values=tuple(sorted(environment)))
+    return canonical_model_digest(identity)
+
+
+def derive_execution_input_hash(
+    *,
+    purpose: ExecutionPurpose,
+    command: tuple[str, ...],
+    logical_cwd: str,
+    environment: tuple[tuple[str, str], ...],
+    repository_state: RepositoryState,
+    environment_image: EnvironmentImage,
+    sandbox: SandboxIdentity,
+    run_as_uid: int,
+    run_as_gid: int,
+    writable_tmpfs_bytes: int,
+    writable_shm_bytes: int,
+    executor_name: str,
+    executor_version: str,
+) -> str:
+    """Derive the recorder's canonical execution-input identity hash."""
+
+    identity = _ExecutionInputIdentity(
+        purpose=purpose,
+        command=command,
+        logical_cwd=logical_cwd,
+        environment=_EnvironmentIdentity(values=tuple(sorted(environment))),
+        repository_state=repository_state,
+        environment_image=environment_image,
+        sandbox=sandbox,
+        run_as_uid=run_as_uid,
+        run_as_gid=run_as_gid,
+        writable_tmpfs_bytes=writable_tmpfs_bytes,
+        writable_shm_bytes=writable_shm_bytes,
+        executor_name=executor_name,
+        executor_version=executor_version,
+    )
+    return canonical_model_digest(identity)
+
+
+def derive_test_definition_hash(
+    *,
+    command: tuple[str, ...],
+    logical_cwd: str,
+    workspace: TestWorkspace,
+    suite_role: TestSuiteRole,
+    framework: TestFramework,
+    parser_name: str,
+    parser_version: str,
+    parser_configuration_hash: str,
+) -> str:
+    """Derive the recorder's canonical semantic test-definition hash."""
+
+    identity = _TestDefinitionIdentity(
+        command=command,
+        logical_cwd=logical_cwd,
+        workspace=workspace,
+        suite_role=suite_role,
+        framework=framework,
+        parser_name=parser_name,
+        parser_version=parser_version,
+        parser_configuration_hash=parser_configuration_hash,
+    )
+    return canonical_model_digest(identity)
+
+
 def record_docker_test_execution(
     *,
     store: LocalArtifactStore,
@@ -196,6 +273,7 @@ def record_docker_test_execution(
 ) -> RecordedTestExecution:
     """Retain bounded stream prefixes/available JUnit and derive records without prose."""
 
+    outcome = revalidate_local_docker_execution_outcome(outcome)
     if len(outcome.stdout.data) > context.sandbox.limits.stdout_max_bytes:
         raise ValueError("retained stdout exceeds the sandbox capture limit")
     if len(outcome.stderr.data) > context.sandbox.limits.stderr_max_bytes:
@@ -252,7 +330,7 @@ def record_docker_test_execution(
                 parsing_warnings.extend(summary.warnings)
 
     if outcome.cleanup_attempted and outcome.cleanup_succeeded is not True:
-        parsing_warnings.append("container cleanup was not verified")
+        parsing_warnings.append(CONTAINER_CLEANUP_UNVERIFIED_WARNING)
     if summary is not None and summary.counts.collected == 0:
         parsing_warnings.append("validated JUnit XML represented zero tests")
     elif (
@@ -275,8 +353,8 @@ def record_docker_test_execution(
         update={"capability_warnings": capability_warnings},
     )
 
-    environment = _EnvironmentIdentity(values=tuple(sorted(context.environment)))
-    execution_input = _ExecutionInputIdentity(
+    environment = tuple(sorted(context.environment))
+    execution_input_hash = derive_execution_input_hash(
         purpose=context.purpose,
         command=context.command,
         logical_cwd=context.logical_cwd,
@@ -308,7 +386,7 @@ def record_docker_test_execution(
         schema_version="1",
         created_at=context.observed_ended_at,
         execution_id=context.execution_id,
-        execution_input_hash=canonical_model_digest(execution_input),
+        execution_input_hash=execution_input_hash,
         purpose=context.purpose,
         owner=VerificationRunOwner(
             owner_type="verification_run",
@@ -316,8 +394,8 @@ def record_docker_test_execution(
         ),
         command=context.command,
         logical_cwd=context.logical_cwd,
-        environment_keys=tuple(name for name, _value in environment.values),
-        environment_digest=canonical_model_digest(environment),
+        environment_keys=tuple(name for name, _value in environment),
+        environment_digest=derive_execution_environment_digest(environment),
         repository_state=context.repository_state,
         environment_image=context.environment_image,
         sandbox=sandbox,
@@ -378,7 +456,7 @@ def record_docker_test_execution(
         ),
     )
     parser_configuration_hash = canonical_model_digest(parser_configuration)
-    test_definition = _TestDefinitionIdentity(
+    test_definition_hash = derive_test_definition_hash(
         command=context.test_command,
         logical_cwd=context.logical_cwd,
         workspace=context.workspace,
@@ -392,7 +470,7 @@ def record_docker_test_execution(
         schema_version="1",
         created_at=context.observed_ended_at,
         test_result_id=context.test_result_id,
-        test_definition_hash=canonical_model_digest(test_definition),
+        test_definition_hash=test_definition_hash,
         execution_id=context.execution_id,
         owner=execution_result.owner,
         task_id=context.repository_state.task_id,
@@ -546,7 +624,11 @@ def _logical_record_prefix(verification_run_id: str, execution_id: str) -> str:
 
 
 __all__ = [
+    "CONTAINER_CLEANUP_UNVERIFIED_WARNING",
     "RecordedTestExecution",
     "TestExecutionContext",
+    "derive_execution_environment_digest",
+    "derive_execution_input_hash",
+    "derive_test_definition_hash",
     "record_docker_test_execution",
 ]

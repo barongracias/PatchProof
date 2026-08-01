@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from patchproof.sandbox.docker import (
+    LOCAL_DOCKER_CAPABILITY_LIMITATIONS,
     DockerCapabilityLimitation,
     DockerCleanupOutcome,
     DockerCleanupReason,
@@ -1414,5 +1415,21 @@ def test_raw_docker_outcomes_reject_contradictory_cleanup_and_start_evidence() -
             stderr=_stream(),
             attach_terminal_reason=None,
             cleanup=cleanup,
-            capability_limitations=(),
+            capability_limitations=LOCAL_DOCKER_CAPABILITY_LIMITATIONS,
+        )
+
+    with pytest.raises(ValueError, match="complete ordered"):
+        DockerExecutionOutcome(
+            terminal_reason=DockerTerminalReason.EXITED,
+            image_id=IMAGE_ID,
+            container_name=CONTAINER_NAME,
+            container_id=CONTAINER_ID,
+            command_started=True,
+            exit_code=0,
+            oom_killed=False,
+            stdout=_stream(),
+            stderr=_stream(),
+            attach_terminal_reason=ProcessTerminalReason.EXITED,
+            cleanup=cleanup,
+            capability_limitations=(DockerCapabilityLimitation.WRITABLE_STORAGE_POLLING,),
         )

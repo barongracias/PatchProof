@@ -10,7 +10,8 @@ verification report. It verifies patches; it is not a general patch-generation a
 The project is in **Phase 1: deterministic execution foundation**. Immutable task schemas, manifest
 validation/hashing, local content-addressed blobs, curated HTTPS Git acquisition, isolated exact
 patch application, tracked-content execution export, constrained local-Docker orchestration, bounded
-pytest JUnit parsing, and a typed baseline/candidate evidence path exist. Phase 1 is not complete:
+pytest JUnit parsing, a typed baseline/candidate evidence path, and bounded durable verification-run
+start/final records exist. Phase 1 is not complete:
 the full repeatability/adversarial exit gate remains open, production HTTPS acquisition has not yet
 been exercised against a real remote in integration tests, and the opt-in live-Docker tests have not
 run because no approved digest-pinned fixture image is locally available. Do not mistake unit-tested

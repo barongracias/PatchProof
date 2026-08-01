@@ -192,7 +192,7 @@ def _create(
     )
 
 
-def test_harness_factory_captures_all_effective_configuration() -> None:
+def test_harness_factory_captures_all_caller_selectable_configuration() -> None:
     configuration = _configuration()
 
     assert configuration.schema_version == "1"

@@ -160,7 +160,10 @@ class LocalArtifactStore:
         expected_byte_count: int,
         max_bytes: int,
     ) -> bytes:
-        descriptor = self._open_blob(blob_path)
+        descriptor = self._open_blob(
+            blob_path,
+            expected_byte_count=expected_byte_count,
+        )
         try:
             before = os.fstat(descriptor)
             self._validate_blob_metadata(
@@ -186,13 +189,22 @@ class LocalArtifactStore:
                 digest.update(chunk)
 
             after = os.fstat(descriptor)
+            self._validate_blob_metadata(
+                blob_path,
+                after,
+                expected_byte_count=expected_byte_count,
+            )
             if (before.st_dev, before.st_ino, before.st_size) != (
                 after.st_dev,
                 after.st_ino,
                 after.st_size,
             ):
                 raise ArtefactStoreError(f"blob {blob_path.name} changed while it was being read")
-            self._validate_current_blob_path(blob_path, after)
+            self._validate_current_blob_path(
+                blob_path,
+                after,
+                expected_byte_count=expected_byte_count,
+            )
         except OSError as error:
             raise ArtefactStoreError(f"could not read blob {blob_path.name}: {error}") from error
         finally:
@@ -210,10 +222,28 @@ class LocalArtifactStore:
             )
         return b"".join(chunks)
 
-    def _open_blob(self, blob_path: Path) -> int:
+    def _open_blob(self, blob_path: Path, *, expected_byte_count: int) -> int:
+        try:
+            pre_open = blob_path.lstat()
+        except FileNotFoundError as error:
+            raise ArtefactStoreError(f"blob {blob_path.name} does not exist") from error
+        except OSError as error:
+            raise ArtefactStoreError(
+                f"blob {blob_path.name} is not a safe readable file: {error}"
+            ) from error
+        if stat.S_ISLNK(pre_open.st_mode):
+            raise ArtefactStoreError(f"blob {blob_path.name} must not be a symlink")
+        self._validate_blob_metadata(
+            blob_path,
+            pre_open,
+            expected_byte_count=expected_byte_count,
+        )
+
         flags = os.O_RDONLY
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
         try:
             descriptor = os.open(blob_path, flags)
         except FileNotFoundError as error:
@@ -224,13 +254,29 @@ class LocalArtifactStore:
             ) from error
 
         try:
-            self._validate_current_blob_path(blob_path, os.fstat(descriptor))
+            opened = os.fstat(descriptor)
+            self._validate_blob_metadata(
+                blob_path,
+                opened,
+                expected_byte_count=expected_byte_count,
+            )
+            self._validate_current_blob_path(
+                blob_path,
+                opened,
+                expected_byte_count=expected_byte_count,
+            )
         except Exception:
             os.close(descriptor)
             raise
         return descriptor
 
-    def _validate_current_blob_path(self, blob_path: Path, opened: os.stat_result) -> None:
+    def _validate_current_blob_path(
+        self,
+        blob_path: Path,
+        opened: os.stat_result,
+        *,
+        expected_byte_count: int,
+    ) -> None:
         try:
             current = blob_path.lstat()
         except FileNotFoundError as error:
@@ -239,6 +285,11 @@ class LocalArtifactStore:
             raise ArtefactStoreError(f"blob {blob_path.name} must not be a symlink")
         if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
             raise ArtefactStoreError(f"blob {blob_path.name} changed during access")
+        self._validate_blob_metadata(
+            blob_path,
+            current,
+            expected_byte_count=expected_byte_count,
+        )
 
     def _validate_blob_metadata(
         self,

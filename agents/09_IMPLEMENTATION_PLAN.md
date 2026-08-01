@@ -46,8 +46,13 @@ transitively by its runner/source versions. A canonical factory derives
 its hash and the wider verification-input hash from validated task/candidate,
 caller-asserted clean source, image, policy, and tool-version identities. The
 runner strictly revalidates and rederives the bundle against its actual inputs.
-Trusted source/tool collectors, injected service policies, and durable lifecycle
-storage are not yet covered and remain explicit Q-008 work.
+A bounded local run store now persists and reloads those exact preimages before
+execution and publishes one orderly completed or failed transition after validating
+the identity-bearing evidence graph when a durable root is present. Trusted
+source/tool collectors, provenance
+fields absent from injected services, process-crash recovery, stale-running repair,
+shared-writer coordination, migration, retention, discovery indexing, and a
+complete transitive artefact inventory remain explicit Q-008 work.
 
 Production acquisition policy and failure handling are covered through a fake Git
 runner. Actual-Git integration tests use a separate test-only local repository
@@ -89,6 +94,8 @@ independently measured container-process interval.
   `PatchCandidate`, `OriginalTestHarnessConfiguration`,
   `VerificationInputIdentity`, `VerificationRun`, `ExecutionResult`, and
   `TestResult`.
+- Bounded local persistence for known-run construction records and one orderly
+  `running -> completed|failed` transition, separate from execution orchestration.
 - Manifest loader with validation, canonical serialization, hashing, and helpful
   errors.
 - Git checkout/worktree service enforcing the curated HTTPS-only acquisition
